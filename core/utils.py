@@ -93,54 +93,84 @@ def rebin_mean_2d(arr: np.ndarray, factor: int) -> np.ndarray:
     )
 
 
-def summarize_array_stats(arr: np.ndarray) -> str:
-    """Return a one-line summary of array statistics."""
-    a = np.asarray(arr)
-    from .gpu_backend import get_cupy
-
-    cp = get_cupy() if a.size >= 16384 else None
-    if cp is not None:
-        try:
-            d_a = cp.asarray(a, dtype=cp.float64)
-            finite = cp.isfinite(d_a)
-            total = int(d_a.size)
-            finite_n = int(cp.count_nonzero(finite))
-            nan_n = int(cp.count_nonzero(cp.isnan(d_a)))
-            posinf_n = int(cp.count_nonzero(cp.isposinf(d_a)))
-            neginf_n = int(cp.count_nonzero(cp.isneginf(d_a)))
-            nonfinite_n = total - finite_n
-            counts = (
-                f"nan={nan_n}, posinf={posinf_n}, neginf={neginf_n}, "
-                f"nonfinite={nonfinite_n}"
-            )
-            if finite_n == 0:
-                return f"shape={a.shape}, finite=0/{total}, {counts}"
-            vals = d_a[finite]
-            return (
-                f"shape={a.shape}, finite={finite_n}/{total}, {counts}, "
-                f"min={float(cp.min(vals)):.4g}, max={float(cp.max(vals)):.4g}, "
-                f"mean={float(cp.mean(vals)):.4g}, std={float(cp.std(vals)):.4g}"
-            )
-        except Exception:
-            pass
-    finite = np.isfinite(a)
-    total = int(a.size)
-    finite_n = int(np.count_nonzero(finite))
-    nan_n = int(np.count_nonzero(np.isnan(a)))
-    posinf_n = int(np.count_nonzero(np.isposinf(a)))
-    neginf_n = int(np.count_nonzero(np.isneginf(a)))
+def _format_summary_stats(
+    shape: tuple,
+    total: int,
+    finite_n: int,
+    nan_n: int,
+    posinf_n: int,
+    neginf_n: int,
+    vmin: Optional[float] = None,
+    vmax: Optional[float] = None,
+    vmean: Optional[float] = None,
+    vstd: Optional[float] = None,
+) -> str:
     nonfinite_n = total - finite_n
     counts = (
         f"nan={nan_n}, posinf={posinf_n}, neginf={neginf_n}, "
         f"nonfinite={nonfinite_n}"
     )
     if finite_n == 0:
-        return f"shape={a.shape}, finite=0/{total}, {counts}"
-    vals = a[finite]
+        return f"shape={shape}, finite=0/{total}, {counts}"
     return (
-        f"shape={a.shape}, finite={finite_n}/{total}, {counts}, "
-        f"min={float(np.min(vals)):.4g}, max={float(np.max(vals)):.4g}, "
-        f"mean={float(np.mean(vals)):.4g}, std={float(np.std(vals)):.4g}"
+        f"shape={shape}, finite={finite_n}/{total}, {counts}, "
+        f"min={vmin:.4g}, max={vmax:.4g}, mean={vmean:.4g}, std={vstd:.4g}"
+    )
+
+
+def summarize_array_stats(arr: np.ndarray) -> str:
+    """Return a one-line summary of array statistics."""
+    a = np.asarray(arr)
+    from .gpu_backend import _free_cupy_pool, _is_oom_error, get_cupy
+
+    cp = get_cupy() if a.size >= 16384 else None
+    if cp is not None:
+        try:
+            d_a = cp.asarray(np.ascontiguousarray(a, dtype=np.float64), dtype=cp.float64)
+            finite = cp.isfinite(d_a)
+            total = int(d_a.size)
+            finite_n = int(cp.count_nonzero(finite))
+            nan_n = int(cp.count_nonzero(cp.isnan(d_a)))
+            posinf_n = int(cp.count_nonzero(cp.isposinf(d_a)))
+            neginf_n = int(cp.count_nonzero(cp.isneginf(d_a)))
+            if finite_n == 0:
+                return _format_summary_stats(a.shape, total, 0, nan_n, posinf_n, neginf_n)
+            vals = d_a[finite]
+            return _format_summary_stats(
+                a.shape,
+                total,
+                finite_n,
+                nan_n,
+                posinf_n,
+                neginf_n,
+                float(cp.min(vals)),
+                float(cp.max(vals)),
+                float(cp.mean(vals)),
+                float(cp.std(vals)),
+            )
+        except Exception as exc:
+            if _is_oom_error(exc):
+                _free_cupy_pool(cp)
+    finite = np.isfinite(a)
+    total = int(a.size)
+    finite_n = int(np.count_nonzero(finite))
+    nan_n = int(np.count_nonzero(np.isnan(a)))
+    posinf_n = int(np.count_nonzero(np.isposinf(a)))
+    neginf_n = int(np.count_nonzero(np.isneginf(a)))
+    if finite_n == 0:
+        return _format_summary_stats(a.shape, total, 0, nan_n, posinf_n, neginf_n)
+    vals = a[finite]
+    return _format_summary_stats(
+        a.shape,
+        total,
+        finite_n,
+        nan_n,
+        posinf_n,
+        neginf_n,
+        float(np.min(vals)),
+        float(np.max(vals)),
+        float(np.mean(vals)),
+        float(np.std(vals)),
     )
 
 

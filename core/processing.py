@@ -15,6 +15,8 @@ import numpy as np
 
 from .gpu_backend import (
     AUTO_GPU_MIN_PIXELS,
+    _free_cupy_pool,
+    _is_oom_error,
     device_context,
     get_cupy,
     gpu_hot_pixel_replace,
@@ -74,6 +76,8 @@ def _hot_pixel_replace(
     sigma = float(sigma)
     if sigma <= 0:
         return arr
+    if arr.size == 0:
+        return np.asarray(arr, dtype=np.float32)
 
     gpu_res = gpu_hot_pixel_replace(arr, window=w, sigma=sigma, device=device)
     if gpu_res is not None:
@@ -165,7 +169,15 @@ def apply_processing(
             "\u6697\u5E27\u5C3A\u5BF8\u5FC5\u987B\u4E0E\u56FE\u50CF\u5C3A\u5BF8\u4E00\u81F4",
         )
         if cp is not None:
-            arr = cp.asnumpy(cp.asarray(arr, dtype=cp.float32) - cp.asarray(dark, dtype=cp.float32))
+            try:
+                arr = cp.asnumpy(
+                    cp.asarray(np.ascontiguousarray(arr, dtype=np.float32))
+                    - cp.asarray(np.ascontiguousarray(dark, dtype=np.float32))
+                )
+            except Exception as exc:
+                if _is_oom_error(exc):
+                    _free_cupy_pool(cp)
+                arr = arr - dark
         else:
             arr = arr - dark
 
@@ -181,19 +193,35 @@ def apply_processing(
             flat,
             "\u5E73\u573A\u5E27\u5C3A\u5BF8\u5FC5\u987B\u4E0E\u56FE\u50CF\u5C3A\u5BF8\u4E00\u81F4",
         )
+        used_gpu_flat = False
         if cp is not None:
-            d_arr = cp.asarray(arr, dtype=cp.float32)
-            d_flat = cp.asarray(flat, dtype=cp.float32)
-            d_denom = d_flat if flat_is_dark_subtracted or dark is None else (d_flat - cp.asarray(dark, dtype=cp.float32))
-            d_safe = cp.isfinite(d_denom) & (cp.abs(d_denom) > 1e-10)
-            invalid_n = int(d_denom.size - int(cp.count_nonzero(d_safe)))
-            if invalid_n:
-                logger.warning(
-                    "Flat correction: %d invalid/near-zero denominator pixels set to NaN",
-                    invalid_n,
+            try:
+                d_arr = cp.asarray(np.ascontiguousarray(arr, dtype=np.float32))
+                d_flat = cp.asarray(np.ascontiguousarray(flat, dtype=np.float32))
+                d_denom = (
+                    d_flat
+                    if flat_is_dark_subtracted or dark is None
+                    else (d_flat - cp.asarray(np.ascontiguousarray(dark, dtype=np.float32)))
                 )
-            arr = cp.asnumpy(cp.where(d_safe, d_arr / cp.where(d_safe, d_denom, 1.0), cp.nan)).astype(np.float32, copy=False)
-        else:
+                d_safe = cp.isfinite(d_denom) & (cp.abs(d_denom) > 1e-10)
+                invalid_n = int(d_denom.size - int(cp.count_nonzero(d_safe)))
+                if invalid_n:
+                    logger.warning(
+                        "Flat correction: %d invalid/near-zero denominator pixels set to NaN",
+                        invalid_n,
+                    )
+                arr = cp.asnumpy(
+                    cp.where(
+                        d_safe,
+                        d_arr / cp.where(d_safe, d_denom, np.float32(1.0)),
+                        np.float32(np.nan),
+                    )
+                ).astype(np.float32, copy=False)
+                used_gpu_flat = True
+            except Exception as exc:
+                if _is_oom_error(exc):
+                    _free_cupy_pool(cp)
+        if not used_gpu_flat:
             denom = flat if flat_is_dark_subtracted or dark is None else (flat - dark)
             with np.errstate(divide='ignore', invalid='ignore'):
                 safe = np.isfinite(denom) & (np.abs(denom) > 1e-10)

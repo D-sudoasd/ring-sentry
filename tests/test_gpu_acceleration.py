@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import threading
 from types import SimpleNamespace
@@ -14,15 +15,18 @@ from core.gpu_backend import (
     active_backend_name,
     device_context,
     gpu_disabled,
+    gpu_hot_pixel_replace,
+    gpu_nanpercentiles,
     recommended_io_workers,
     run_vram_batched,
     score_opencl_gpu_device,
     select_discrete_opencl_device,
     vram_batch_size,
 )
-from core.overexposure_repair import ProcessConfig, near_bright_mask
+from core.overexposure_repair import ProcessConfig, array_stats, near_bright_mask
 from core.processing import apply_processing, apply_processing_batch
 from core.quality import analyze_image_quality, detect_ring_outliers
+from core.utils import rebin_mean_2d, summarize_array_stats
 from core.worker import process_files_batch
 
 
@@ -221,3 +225,124 @@ def test_vram_batching_oom_halving_and_multithreaded_worker(tmp_path: Path):
     logs_batch = process_files_batch(args_list, max_workers=3, device="auto")
     assert len(logs_batch) == 3
     assert all(any(line.startswith("SUCCESS:") for line in logs) for logs in logs_batch)
+
+
+@pytest.mark.parametrize("dev", ["auto", "opencl", "cpu"])
+def test_adversarial_edge_cases_empty_1px_thin_nan_non_contiguous_and_validation(dev: str):
+    # Empty 2D arrays
+    empty = np.empty((0, 8), dtype=np.float32)
+    assert apply_processing(empty, hot_pixel_enable=True, device=dev).shape == (0, 8)
+    qc_empty = analyze_image_quality(empty, device=dev)
+    assert qc_empty.stats["total_pixels"] == 0 and qc_empty.stats["finite_count"] == 0
+    assert detect_ring_outliers(empty, device=dev).shape == (0, 8)
+    assert near_bright_mask(empty, np.zeros((0, 8), dtype=bool), 100, 2, device=dev).shape == (0, 8)
+    assert np.isnan(array_stats(empty)[0])
+    assert "finite=0/0" in summarize_array_stats(empty)
+
+    # 1-element and thin (1, 4096) / (4096, 1) arrays (exercises OpenCL 3x3 reflect guard)
+    one = np.array([[42.0]], dtype=np.float32)
+    assert apply_processing(one, hot_pixel_enable=True, device=dev)[0, 0] == pytest.approx(42.0)
+    thin_row = np.full((1, 4096), 10.0, dtype=np.float32)
+    thin_row[0, 2048] = 99999.0
+    thin_gpu = apply_processing(thin_row, hot_pixel_enable=True, hot_pixel_window=3, device=dev)
+    thin_cpu = apply_processing(thin_row, hot_pixel_enable=True, hot_pixel_window=3, device="cpu")
+    np.testing.assert_allclose(thin_gpu, thin_cpu, rtol=1e-5, atol=1e-5)
+
+    # All-NaN large frame
+    all_nan = np.full((128, 128), np.nan, dtype=np.float32)
+    proc_nan = apply_processing(all_nan, hot_pixel_enable=True, pclip_low=1.0, pclip_high=99.0, device=dev)
+    assert np.all(np.isnan(proc_nan))
+    qc_nan = analyze_image_quality(all_nan, device=dev)
+    assert qc_nan.stats["finite_count"] == 0 and qc_nan.stats["nan_count"] == 16384
+    assert not np.any(detect_ring_outliers(all_nan, device=dev))
+
+    # Rebin preserves inf semantics identically to np.nanmean
+    inf_img = np.ones((128, 128), dtype=np.float32)
+    inf_img[0, 0] = np.inf
+    inf_img[0, 1] = np.nan
+    with device_context(dev):
+        reb = rebin_mean_2d(inf_img, 2)
+    with device_context("cpu"):
+        reb_cpu = rebin_mean_2d(inf_img, 2)
+    np.testing.assert_allclose(reb, reb_cpu, rtol=1e-6, atol=1e-6, equal_nan=True)
+    assert np.isposinf(reb[0, 0])
+
+    # Non-contiguous, negative-stride, read-only uint16 views
+    base = np.arange(128 * 128, dtype=np.uint16).reshape(128, 128)
+    view = base[::-1, ::-1]
+    view.setflags(write=False)
+    out_gpu = apply_processing(view, hot_pixel_enable=True, bin_factor=2, device=dev)
+    out_cpu = apply_processing(view, hot_pixel_enable=True, bin_factor=2, device="cpu")
+    np.testing.assert_allclose(out_gpu, out_cpu, rtol=1e-5, atol=1e-5, equal_nan=True)
+    qc_v_gpu = analyze_image_quality(view, device=dev)
+    qc_v_cpu = analyze_image_quality(view, device="cpu")
+    assert qc_v_gpu.stats["saturated_high_count"] == qc_v_cpu.stats["saturated_high_count"]
+    assert qc_v_gpu.stats["mean"] == pytest.approx(qc_v_cpu.stats["mean"], rel=1e-6)
+
+    # Validation errors MUST raise ValueError (never silently swallowed by GPU fallback)
+    valid_img = np.ones((64, 64), dtype=np.float32)
+    with pytest.raises(ValueError):
+        near_bright_mask(valid_img, np.zeros((32, 32), dtype=bool), 100, 2, device=dev)
+    with pytest.raises(ValueError):
+        gpu_hot_pixel_replace(np.ones((64,), dtype=np.float32), device=dev)
+    with pytest.raises(ValueError):
+        gpu_nanpercentiles(valid_img, [-1.0, 50.0], device=dev)
+    with pytest.raises(ValueError):
+        detect_ring_outliers(valid_img, sigma=float("nan"), device=dev)
+    with pytest.raises(ValueError):
+        detect_ring_outliers(valid_img, mask=np.ones((8, 8), dtype=bool), device=dev)
+    with pytest.raises(ValueError):
+        vram_batch_size((-1, 64))
+    with pytest.raises(ValueError):
+        vram_batch_size((64, 64), safety_fraction=0.0)
+    cpu_called = False
+
+    def _fail_val(*_args, **_kwargs):
+        raise ValueError("bad-param")
+
+    def _mark_cpu(f):
+        nonlocal cpu_called
+        cpu_called = True
+        return f
+
+    if dev != "cpu":
+        with pytest.raises(ValueError, match="bad-param"):
+            run_vram_batched([valid_img], _fail_val, _mark_cpu, device=dev)
+        assert not cpu_called
+    else:
+        with pytest.raises(ValueError, match="bad-param"):
+            run_vram_batched([valid_img], _fail_val, _fail_val, device=dev)
+
+
+def test_device_context_opencl_honored_for_auto_default():
+    with device_context("opencl"):
+        assert active_backend_name("auto") == "opencl"
+        assert gpu_backend.get_cupy("auto") is None
+
+
+@pytest.mark.parametrize("dev", ["auto", "opencl"])
+def test_multithreaded_gpu_and_opencl_execution_is_thread_safe(dev: str):
+    frames = [_make_diffraction_frame((128, 128)) + float(i) for i in range(12)]
+    expected_cpu = [
+        apply_processing(f, hot_pixel_enable=True, hot_pixel_window=3, device="cpu")
+        for f in frames
+    ]
+    cbf_base = np.full((128, 128), 100, dtype=np.int32)
+    cbf_base[60:64, 60:64] = 25000
+    cbf_base[62, 65] = 0
+    zmask = cbf_base == 0
+    expected_nb = near_bright_mask(cbf_base, zmask, bright_threshold=20000, radius=3, device="cpu")
+
+    def worker(idx: int) -> tuple[np.ndarray, np.ndarray, int]:
+        proc = apply_processing(frames[idx], hot_pixel_enable=True, hot_pixel_window=3, device=dev)
+        nb = near_bright_mask(cbf_base, zmask, bright_threshold=20000, radius=3, device=dev)
+        qc = analyze_image_quality(frames[idx], device=dev)
+        return proc, nb, int(qc.stats["finite_count"])
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(worker, range(len(frames))))
+
+    for idx, (proc, nb, finite_n) in enumerate(results):
+        np.testing.assert_allclose(proc, expected_cpu[idx], rtol=1e-5, atol=1e-5, equal_nan=True)
+        assert np.array_equal(nb, expected_nb)
+        assert finite_n == 128 * 128 - 1

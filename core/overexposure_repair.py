@@ -820,37 +820,46 @@ def replacement_for_dtype(dtype, value: Union[int, float]):
 
 
 def array_stats(data) -> tuple[float, float, float, str, str]:
-    cp = get_cupy() if getattr(data, "size", 0) >= 65536 else None
+    arr = np.asarray(data)
+    if arr.size == 0:
+        return (float("nan"), float("nan"), float("nan"), str(arr.dtype), str(tuple(arr.shape)))
+    cp = get_cupy() if arr.size >= 65536 else None
     if cp is not None:
         try:
-            d = cp.asarray(data)
+            d = cp.asarray(np.ascontiguousarray(arr))
             return (
                 float(cp.min(d)),
                 float(cp.max(d)),
                 float(cp.mean(d, dtype=cp.float64)),
-                str(data.dtype),
-                str(tuple(data.shape)),
+                str(arr.dtype),
+                str(tuple(arr.shape)),
             )
         except Exception:
             pass
     return (
-        float(np.min(data)),
-        float(np.max(data)),
-        float(np.mean(data)),
-        str(data.dtype),
-        str(tuple(data.shape)),
+        float(np.min(arr)),
+        float(np.max(arr)),
+        float(np.mean(arr)),
+        str(arr.dtype),
+        str(tuple(arr.shape)),
     )
 
 
 def near_bright_mask(data, zero_mask, bright_threshold: int, radius: int, *, device: Optional[str] = "auto"):
-    if data.ndim != 2:
+    data_arr = np.asarray(data)
+    zmask_arr = np.asarray(zero_mask, dtype=bool)
+    if data_arr.ndim != 2:
         raise ValueError("near_bright mode requires a 2D detector image.")
-    gpu_mask = gpu_near_bright_mask(data, zero_mask, bright_threshold, radius, device=device)
+    if zmask_arr.shape != data_arr.shape:
+        raise ValueError(f"zero_mask shape {zmask_arr.shape} does not match image shape {data_arr.shape}")
+    if data_arr.size == 0:
+        return np.zeros(data_arr.shape, dtype=bool)
+    gpu_mask = gpu_near_bright_mask(data_arr, zmask_arr, bright_threshold, radius, device=device)
     if gpu_mask is not None:
         return gpu_mask
-    bright = data >= bright_threshold
-    near = np.zeros(data.shape, dtype=bool)
-    h, w = data.shape
+    bright = data_arr >= bright_threshold
+    near = np.zeros(data_arr.shape, dtype=bool)
+    h, w = data_arr.shape
     r = max(1, int(radius))
 
     for dy in range(-r, r + 1):
@@ -868,7 +877,7 @@ def near_bright_mask(data, zero_mask, bright_threshold: int, radius: int, *, dev
             else:
                 src_x = dst_x = slice(0, w)
             near[dst_y, dst_x] |= bright[src_y, src_x]
-    return zero_mask & near
+    return zmask_arr & near
 
 
 def make_target_mask(data, cfg: ProcessConfig):
@@ -1714,16 +1723,22 @@ def scan_duplicate_cbf_downloads(
                 "data_dir": str(data_dir),
             })
 
-        def file_progress(file_index: int, total_files: int, result: DuplicateCbfResult) -> None:
+        def file_progress(
+            file_index: int,
+            total_files: int,
+            result: DuplicateCbfResult,
+            _dir_index: int = dir_index,
+            _data_dir: Path = data_dir,
+        ) -> None:
             if not progress_callback:
                 return
             progress_callback({
                 "phase": "duplicate_file",
-                "dir_index": dir_index,
+                "dir_index": _dir_index,
                 "total_dirs": total_dirs,
                 "file_index": file_index,
                 "total_files": total_files,
-                "data_dir": str(data_dir),
+                "data_dir": str(_data_dir),
                 "duplicate_file": result.duplicate_file,
                 "status": result.status,
                 "action": result.action,
@@ -2368,16 +2383,23 @@ def cleanup_corrected_original_cbfs(
                 progress_callback({"phase": "cleanup_directory_done", **asdict(current), **original_cleanup_counts(results)})
             continue
 
-        def eval_progress(file_index: int, total_files: int, file_path: Path, status: str) -> None:
+        def eval_progress(
+            file_index: int,
+            total_files: int,
+            file_path: Path,
+            status: str,
+            _dir_index: int = dir_index,
+            _data_dir: Path = data_dir,
+        ) -> None:
             if not progress_callback:
                 return
             progress_callback({
                 "phase": "cleanup_validate_file",
-                "dir_index": dir_index,
+                "dir_index": _dir_index,
                 "total_dirs": total_dirs,
                 "file_index": file_index,
                 "total_files": total_files,
-                "data_dir": str(data_dir),
+                "data_dir": str(_data_dir),
                 "file": str(file_path),
                 "status": status,
             })
@@ -2533,17 +2555,25 @@ def auto_process_cbf_tree(
 
         existing_output_dir = data_dir / AUTO_OUTPUT_DIR_NAME
         if existing_output_dir.exists():
-            def corrected_eval_progress(file_index: int, total_files: int, file_path: Path, status: str) -> None:
+            def corrected_eval_progress(
+                file_index: int,
+                total_files: int,
+                file_path: Path,
+                status: str,
+                _dir_index: int = dir_index,
+                _data_dir_key: str = data_dir_key,
+                _existing_output_dir: Path = existing_output_dir,
+            ) -> None:
                 if not progress_callback:
                     return
                 progress_callback({
                     "phase": "pipeline_corrected_output_validate_file",
-                    "dir_index": dir_index,
+                    "dir_index": _dir_index,
                     "total_dirs": total_dirs,
                     "file_index": file_index,
                     "total_files": total_files,
-                    "data_dir": data_dir_key,
-                    "output_dir": str(existing_output_dir),
+                    "data_dir": _data_dir_key,
+                    "output_dir": str(_existing_output_dir),
                     "file": str(file_path),
                     "status": status,
                 })
@@ -2664,15 +2694,21 @@ def auto_process_cbf_tree(
                 continue
 
         try:
-            def scan_progress(file_index: int, total_files: int, file_result: FileResult) -> None:
+            def scan_progress(
+                file_index: int,
+                total_files: int,
+                file_result: FileResult,
+                _dir_index: int = dir_index,
+                _data_dir_key: str = data_dir_key,
+            ) -> None:
                 if progress_callback:
                     progress_callback({
                         "phase": "pipeline_overexposure_scan_file",
-                        "dir_index": dir_index,
+                        "dir_index": _dir_index,
                         "total_dirs": total_dirs,
                         "file_index": file_index,
                         "total_files": total_files,
-                        "data_dir": data_dir_key,
+                        "data_dir": _data_dir_key,
                         "file": file_result.relative_path or Path(file_result.input_file).name,
                         "target_pixels": file_result.target_pixels,
                         "status": file_result.status,
@@ -2733,16 +2769,23 @@ def auto_process_cbf_tree(
             else:
                 output_dir = data_dir / AUTO_OUTPUT_DIR_NAME
 
-                def repair_progress(file_index: int, total_files: int, file_result: FileResult) -> None:
+                def repair_progress(
+                    file_index: int,
+                    total_files: int,
+                    file_result: FileResult,
+                    _dir_index: int = dir_index,
+                    _data_dir_key: str = data_dir_key,
+                    _output_dir: Path = output_dir,
+                ) -> None:
                     if progress_callback:
                         progress_callback({
                             "phase": "pipeline_overexposure_repair_file",
-                            "dir_index": dir_index,
+                            "dir_index": _dir_index,
                             "total_dirs": total_dirs,
                             "file_index": file_index,
                             "total_files": total_files,
-                            "data_dir": data_dir_key,
-                            "output_dir": str(output_dir),
+                            "data_dir": _data_dir_key,
+                            "output_dir": str(_output_dir),
                             "file": file_result.relative_path or Path(file_result.input_file).name,
                             "target_pixels": file_result.target_pixels,
                             "status": file_result.status,
@@ -3116,14 +3159,18 @@ def auto_overexposure_repair(root: Path, base_cfg: ProcessConfig,
                 "data_dir": str(data_dir),
             })
 
-        def emit_directory_done(result: AutoDirectoryResult) -> None:
+        def emit_directory_done(
+            result: AutoDirectoryResult,
+            _dir_index: int = dir_index,
+            _data_dir: Path = data_dir,
+        ) -> None:
             if not progress_callback:
                 return
             progress_callback({
                 "phase": "directory_done",
-                "dir_index": dir_index,
+                "dir_index": _dir_index,
                 "total_dirs": total_dirs,
-                "data_dir": str(data_dir),
+                "data_dir": str(_data_dir),
                 "status": result.status,
                 "scanned_dirs": len(auto_results),
                 "repaired_dirs": sum(1 for r in auto_results if r.status == "repaired"),
@@ -3195,15 +3242,21 @@ def auto_overexposure_repair(root: Path, base_cfg: ProcessConfig,
                     emit_directory_done(result)
                     continue
 
-            def scan_progress(i, total, file_result):
+            def scan_progress(
+                i,
+                total,
+                file_result,
+                _dir_index: int = dir_index,
+                _data_dir: Path = data_dir,
+            ):
                 if progress_callback:
                     progress_callback({
                         "phase": "scan_file",
-                        "dir_index": dir_index,
+                        "dir_index": _dir_index,
                         "total_dirs": total_dirs,
                         "file_index": i,
                         "total_files": total,
-                        "data_dir": str(data_dir),
+                        "data_dir": str(_data_dir),
                         "file": file_result.relative_path or Path(file_result.input_file).name,
                         "target_pixels": file_result.target_pixels,
                         "status": file_result.status,
@@ -3244,16 +3297,23 @@ def auto_overexposure_repair(root: Path, base_cfg: ProcessConfig,
 
             output_dir = data_dir / AUTO_OUTPUT_DIR_NAME
 
-            def repair_progress(i, total, file_result):
+            def repair_progress(
+                i,
+                total,
+                file_result,
+                _dir_index: int = dir_index,
+                _data_dir: Path = data_dir,
+                _output_dir: Path = output_dir,
+            ):
                 if progress_callback:
                     progress_callback({
                         "phase": "repair_file",
-                        "dir_index": dir_index,
+                        "dir_index": _dir_index,
                         "total_dirs": total_dirs,
                         "file_index": i,
                         "total_files": total,
-                        "data_dir": str(data_dir),
-                        "output_dir": str(output_dir),
+                        "data_dir": str(_data_dir),
+                        "output_dir": str(_output_dir),
                         "file": file_result.relative_path or Path(file_result.input_file).name,
                         "target_pixels": file_result.target_pixels,
                         "status": file_result.status,
