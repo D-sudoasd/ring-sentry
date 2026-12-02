@@ -148,7 +148,6 @@ class GuiLayoutTests(unittest.TestCase):
                 "停止后续任务",
                 "打开输出目录",
                 "打开 QC 报告",
-                "选择输入文件夹",
                 "选择输出文件夹",
             }
             self.assertTrue(

@@ -298,8 +298,8 @@ class AdvancedQApp(tk.Tk):
         s = self.vars[key].get().strip()
         try:
             val = float(s)
-        except Exception:
-            raise ValueError(f"{key} is not a valid number.")
+        except Exception as exc:
+            raise ValueError(f"{key} is not a valid number.") from exc
         if not math.isfinite(val):
             raise ValueError(f"{key} must be finite.")
         if positive is True and val <= 0:
@@ -314,8 +314,8 @@ class AdvancedQApp(tk.Tk):
             raise ValueError(f"{key} is empty.")
         try:
             raw = float(s)
-        except Exception:
-            raise ValueError(f"{key} is not a valid integer.")
+        except Exception as exc:
+            raise ValueError(f"{key} is not a valid integer.") from exc
         if not math.isfinite(raw):
             raise ValueError(f"{key} must be finite.")
         if abs(raw - round(raw)) > 1e-9:
