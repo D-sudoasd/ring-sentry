@@ -1,9 +1,14 @@
 """Worker function for threaded batch processing."""
 
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from typing import Callable, Optional, Sequence
 
 import numpy as np
 
+from .gpu_backend import device_context, recommended_io_workers
 from .quality import analyze_image_quality, quality_summary_line
 from .processing import processing_is_identity
 from .loader import load_image_with_info
@@ -116,6 +121,7 @@ def process_one_file(args):
             arr,
             metadata=source_meta,
             source_name=file_path.name,
+            device=proc_opts.get("device", "auto"),
         )
         logs.append(quality_summary_line(quality_report))
         for finding in quality_report.findings:
@@ -159,6 +165,7 @@ def process_one_file(args):
             hot_pixel_enable=proc_opts.get("hot_pixel_enable", False),
             hot_pixel_window=proc_opts.get("hot_pixel_window", 3),
             hot_pixel_sigma=proc_opts.get("hot_pixel_sigma", 8.0),
+            device=proc_opts.get("device", "auto"),
         )
         logs.append(
             f"INFO: {file_path.name} [{source_meta.get('source_kind')}, "
@@ -265,3 +272,38 @@ def process_one_file(args):
             if reservation_path is not None:
                 release_output_reservation(reservation_path, file_path)
     return logs
+
+
+def process_files_batch(
+    args_list: Sequence[tuple],
+    *,
+    max_workers: Optional[int] = None,
+    device: Optional[str] = "auto",
+    on_done: Optional[Callable[[list], None]] = None,
+) -> list[list]:
+    """Execute batch file loading, GPU QC/preprocessing, and export via ThreadPoolExecutor."""
+    if not args_list:
+        return []
+    workers = recommended_io_workers() if not max_workers or max_workers <= 0 else int(max_workers)
+
+    def _run_one(item: tuple) -> list:
+        with device_context(device):
+            return process_one_file(item)
+
+    results: list[list] = []
+    if workers == 1 or len(args_list) == 1:
+        for item in args_list:
+            res = _run_one(item)
+            results.append(res)
+            if on_done is not None:
+                on_done(res)
+        return results
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(_run_one, item) for item in args_list]
+        for fut in as_completed(futures):
+            res = fut.result()
+            results.append(res)
+            if on_done is not None:
+                on_done(res)
+    return results

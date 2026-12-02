@@ -6,10 +6,21 @@ flat-field invalid pixels, and binning edge cropping, are validated strictly
 and logged where possible.
 """
 
+from __future__ import annotations
+
 import logging
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
+
+from .gpu_backend import (
+    AUTO_GPU_MIN_PIXELS,
+    device_context,
+    get_cupy,
+    gpu_hot_pixel_replace,
+    gpu_nanpercentiles,
+    run_vram_batched,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -40,7 +51,11 @@ def _finite_float(value, name: str) -> float:
 
 
 def _hot_pixel_replace(
-    arr: np.ndarray, window: int = 3, sigma: float = 8.0
+    arr: np.ndarray,
+    window: int = 3,
+    sigma: float = 8.0,
+    *,
+    device: Optional[str] = None,
 ) -> np.ndarray:
     """Suppress isolated hot pixels using local median + MAD threshold.
 
@@ -59,6 +74,13 @@ def _hot_pixel_replace(
     sigma = float(sigma)
     if sigma <= 0:
         return arr
+
+    gpu_res = gpu_hot_pixel_replace(arr, window=w, sigma=sigma, device=device)
+    if gpu_res is not None:
+        out_gpu, replaced_n = gpu_res
+        if replaced_n:
+            logger.info("Hot pixel suppression: %d pixels replaced", replaced_n)
+        return out_gpu
 
     a = np.asarray(arr, dtype=np.float32)
     pad = w // 2
@@ -112,6 +134,8 @@ def apply_processing(
     hot_pixel_enable: bool = False,
     hot_pixel_window: int = 3,
     hot_pixel_sigma: float = 8.0,
+    *,
+    device: Optional[str] = "auto",
 ):
     """Apply the preprocessing pipeline to a 2D detector image.
 
@@ -129,6 +153,7 @@ def apply_processing(
     """
     arr = _as_2d_float32(arr, "\u539F\u59CB\u56FE\u50CF")
     original_shape = arr.shape
+    cp = get_cupy(device) if arr.size >= AUTO_GPU_MIN_PIXELS else None
 
     # 1. Dark frame subtraction: result = raw - dark.
     dark = None
@@ -139,7 +164,10 @@ def apply_processing(
             dark,
             "\u6697\u5E27\u5C3A\u5BF8\u5FC5\u987B\u4E0E\u56FE\u50CF\u5C3A\u5BF8\u4E00\u81F4",
         )
-        arr = arr - dark
+        if cp is not None:
+            arr = cp.asnumpy(cp.asarray(arr, dtype=cp.float32) - cp.asarray(dark, dtype=cp.float32))
+        else:
+            arr = arr - dark
 
     # 2. Flat field correction.  Near-zero denominator is invalid.
     if flat_frame is not None:
@@ -153,16 +181,29 @@ def apply_processing(
             flat,
             "\u5E73\u573A\u5E27\u5C3A\u5BF8\u5FC5\u987B\u4E0E\u56FE\u50CF\u5C3A\u5BF8\u4E00\u81F4",
         )
-        denom = flat if flat_is_dark_subtracted or dark is None else (flat - dark)
-        with np.errstate(divide='ignore', invalid='ignore'):
-            safe = np.isfinite(denom) & (np.abs(denom) > 1e-10)
-            invalid_n = int(denom.size - np.count_nonzero(safe))
+        if cp is not None:
+            d_arr = cp.asarray(arr, dtype=cp.float32)
+            d_flat = cp.asarray(flat, dtype=cp.float32)
+            d_denom = d_flat if flat_is_dark_subtracted or dark is None else (d_flat - cp.asarray(dark, dtype=cp.float32))
+            d_safe = cp.isfinite(d_denom) & (cp.abs(d_denom) > 1e-10)
+            invalid_n = int(d_denom.size - int(cp.count_nonzero(d_safe)))
             if invalid_n:
                 logger.warning(
                     "Flat correction: %d invalid/near-zero denominator pixels set to NaN",
                     invalid_n,
                 )
-            arr = np.where(safe, arr / denom, np.nan)
+            arr = cp.asnumpy(cp.where(d_safe, d_arr / cp.where(d_safe, d_denom, 1.0), cp.nan)).astype(np.float32, copy=False)
+        else:
+            denom = flat if flat_is_dark_subtracted or dark is None else (flat - dark)
+            with np.errstate(divide='ignore', invalid='ignore'):
+                safe = np.isfinite(denom) & (np.abs(denom) > 1e-10)
+                invalid_n = int(denom.size - np.count_nonzero(safe))
+                if invalid_n:
+                    logger.warning(
+                        "Flat correction: %d invalid/near-zero denominator pixels set to NaN",
+                        invalid_n,
+                    )
+                arr = np.where(safe, arr / denom, np.nan)
 
     # 3. Constant background subtraction.
     bg = _finite_float(bg_offset, "BG Offset") if bg_offset is not None else 0.0
@@ -238,8 +279,12 @@ def apply_processing(
                 raise ValueError(
                     "\u767E\u5206\u4F4D\u4E0A\u9650\u5FC5\u987B >= \u767E\u5206\u4F4D\u4E0B\u9650"
                 )
-            lo_v = float(np.nanpercentile(arr, lo_q))
-            hi_v = float(np.nanpercentile(arr, hi_q))
+            gpu_pct = gpu_nanpercentiles(arr, [lo_q, hi_q], device=device)
+            if gpu_pct is not None:
+                lo_v, hi_v = gpu_pct
+            else:
+                lo_v = float(np.nanpercentile(arr, lo_q))
+                hi_v = float(np.nanpercentile(arr, hi_q))
             if lo_v <= hi_v:
                 arr = np.clip(arr, lo_v, hi_v)
 
@@ -252,7 +297,9 @@ def apply_processing(
 
     # 10. Hot pixel suppression.
     if hot_pixel_enable:
-        arr = _hot_pixel_replace(arr, window=hot_pixel_window, sigma=hot_pixel_sigma)
+        arr = _hot_pixel_replace(
+            arr, window=hot_pixel_window, sigma=hot_pixel_sigma, device=device
+        )
 
     # 11. Rotation and flipping.
     rot_map = {"0": 0, "90": 1, "180": 2, "270": 3}
@@ -270,7 +317,8 @@ def apply_processing(
     bin_factor = int(bin_factor)
     if bin_factor < 1:
         raise ValueError("Binning \u5FC5\u987B >= 1")
-    arr = rebin_mean_2d(arr, bin_factor)
+    with device_context(device):
+        arr = rebin_mean_2d(arr, bin_factor)
 
     # 13. Intensity transform.
     if intensity_transform not in ("none", "log1p", "log10p", "sqrt"):
@@ -362,4 +410,21 @@ def processing_is_identity(proc_opts: dict) -> bool:
         and float(proc_opts.get("gamma", 1.0) or 1.0) == 1.0
         and str(proc_opts.get("norm_mode", "none")) == "none"
         and not proc_opts.get("hot_pixel_enable", False)
+    )
+
+
+def apply_processing_batch(
+    frames: Sequence[np.ndarray],
+    *,
+    device: Optional[str] = "auto",
+    max_batch: int = 64,
+    **proc_kwargs,
+) -> list[np.ndarray]:
+    """Process a batch of 2D detector frames in 16 GB VRAM-aware chunks with OOM fallback."""
+    return run_vram_batched(
+        frames,
+        batch_fn=lambda chunk, dev: [apply_processing(f, device=dev, **proc_kwargs) for f in chunk],
+        cpu_fn=lambda f: apply_processing(f, device="cpu", **proc_kwargs),
+        device=device,
+        max_batch=max_batch,
     )

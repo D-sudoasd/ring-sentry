@@ -10,6 +10,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .gpu_backend import detect_ring_outlier_mask, gpu_analyze_quality_stats
+
 
 @dataclass
 class QualityFinding:
@@ -115,6 +117,8 @@ def analyze_image_quality(
     arr,
     metadata: Optional[Dict[str, Any]] = None,
     source_name: str = "",
+    *,
+    device: Optional[str] = "auto",
 ) -> QualityReport:
     """Analyze a 2D image and return transparent QC facts and suggestions."""
     metadata = dict(metadata or {})
@@ -122,73 +126,82 @@ def analyze_image_quality(
     if a.ndim != 2:
         raise ValueError(f"QC expects a 2D image, got shape={a.shape}")
 
-    total = int(a.size)
-    finite_mask = np.isfinite(a)
-    finite_count = int(np.count_nonzero(finite_mask))
-    nan_count = int(np.count_nonzero(np.isnan(a)))
-    inf_count = int(np.count_nonzero(np.isinf(a)))
-    zero_count = int(np.count_nonzero(a == 0))
-    negative_count = int(np.count_nonzero(finite_mask & (a < 0)))
-    values = _finite_values(a.astype(np.float64, copy=False))
-
     dtype = str(metadata.get("dtype") or a.dtype)
     source_kind = str(metadata.get("source_kind") or "")
     source_name = source_name or str(metadata.get("source_name") or "")
 
-    stats: Dict[str, Any] = {
-        "total_pixels": total,
-        "finite_count": finite_count,
-        "nan_count": nan_count,
-        "inf_count": inf_count,
-        "zero_count": zero_count,
-        "negative_count": negative_count,
-        "zero_ratio": zero_count / total if total else 0.0,
-        "negative_ratio": negative_count / total if total else 0.0,
-        "finite_ratio": finite_count / total if total else 0.0,
-    }
-
-    if finite_count:
-        vmin = float(np.min(values))
-        vmax = float(np.max(values))
-        median = float(np.median(values))
-        p1 = _safe_percentile(values, 1.0)
-        p99 = _safe_percentile(values, 99.0)
-        stats.update({
-            "min": vmin,
-            "max": vmax,
-            "mean": float(np.mean(values)),
-            "std": float(np.std(values)),
-            "median": median,
-            "p1": p1,
-            "p99": p99,
-            "dynamic_range": vmax - vmin,
-            "suspected_extreme_count": _suspected_extreme_count(values),
-            "isolated_extreme_count": _isolated_extreme_count(
-                a.astype(np.float64, copy=False), values
-            ),
-        })
+    gpu_stats = gpu_analyze_quality_stats(a, device=device)
+    if gpu_stats is not None:
+        stats = gpu_stats
+        total = int(stats["total_pixels"])
+        finite_count = int(stats["finite_count"])
+        nan_count = int(stats["nan_count"])
+        inf_count = int(stats["inf_count"])
+        saturated_high_count = int(stats["saturated_high_count"])
     else:
-        stats.update({
-            "min": None,
-            "max": None,
-            "mean": None,
-            "std": None,
-            "median": None,
-            "p1": None,
-            "p99": None,
-            "dynamic_range": None,
-            "suspected_extreme_count": 0,
-            "isolated_extreme_count": 0,
-        })
+        total = int(a.size)
+        finite_mask = np.isfinite(a)
+        finite_count = int(np.count_nonzero(finite_mask))
+        nan_count = int(np.count_nonzero(np.isnan(a)))
+        inf_count = int(np.count_nonzero(np.isinf(a)))
+        zero_count = int(np.count_nonzero(a == 0))
+        negative_count = int(np.count_nonzero(finite_mask & (a < 0)))
+        values = _finite_values(a.astype(np.float64, copy=False))
 
-    saturated_high_count = 0
-    try:
-        if np.issubdtype(a.dtype, np.integer):
-            info = np.iinfo(a.dtype)
-            saturated_high_count = int(np.count_nonzero(a == info.max))
-    except Exception:
+        stats = {
+            "total_pixels": total,
+            "finite_count": finite_count,
+            "nan_count": nan_count,
+            "inf_count": inf_count,
+            "zero_count": zero_count,
+            "negative_count": negative_count,
+            "zero_ratio": zero_count / total if total else 0.0,
+            "negative_ratio": negative_count / total if total else 0.0,
+            "finite_ratio": finite_count / total if total else 0.0,
+        }
+
+        if finite_count:
+            vmin = float(np.min(values))
+            vmax = float(np.max(values))
+            median = float(np.median(values))
+            p1 = _safe_percentile(values, 1.0)
+            p99 = _safe_percentile(values, 99.0)
+            stats.update({
+                "min": vmin,
+                "max": vmax,
+                "mean": float(np.mean(values)),
+                "std": float(np.std(values)),
+                "median": median,
+                "p1": p1,
+                "p99": p99,
+                "dynamic_range": vmax - vmin,
+                "suspected_extreme_count": _suspected_extreme_count(values),
+                "isolated_extreme_count": _isolated_extreme_count(
+                    a.astype(np.float64, copy=False), values
+                ),
+            })
+        else:
+            stats.update({
+                "min": None,
+                "max": None,
+                "mean": None,
+                "std": None,
+                "median": None,
+                "p1": None,
+                "p99": None,
+                "dynamic_range": None,
+                "suspected_extreme_count": 0,
+                "isolated_extreme_count": 0,
+            })
+
         saturated_high_count = 0
-    stats["saturated_high_count"] = saturated_high_count
+        try:
+            if np.issubdtype(a.dtype, np.integer):
+                info = np.iinfo(a.dtype)
+                saturated_high_count = int(np.count_nonzero(a == info.max))
+        except Exception:
+            saturated_high_count = 0
+        stats["saturated_high_count"] = saturated_high_count
 
     findings: List[QualityFinding] = []
     suggestions: List[QualitySuggestion] = []
@@ -376,3 +389,25 @@ def format_quality_report(report: QualityReport) -> str:
     else:
         lines.append("\n结论: 未发现明显自动质控风险。")
     return "\n".join(lines)
+
+
+def detect_ring_outliers(
+    arr,
+    center_x: Optional[float] = None,
+    center_y: Optional[float] = None,
+    *,
+    radial_bins: int = 256,
+    sigma: float = 6.0,
+    mask: Optional[np.ndarray] = None,
+    device: Optional[str] = "auto",
+) -> np.ndarray:
+    """Detect zingers/outliers along concentric diffraction rings (GPU-accelerated by default)."""
+    return detect_ring_outlier_mask(
+        arr,
+        center_x=center_x,
+        center_y=center_y,
+        radial_bins=radial_bins,
+        sigma=sigma,
+        mask=mask,
+        device=device,
+    )
