@@ -82,6 +82,11 @@ def rebin_mean_2d(arr: np.ndarray, factor: int) -> np.ndarray:
             f"(lost {h - h2} rows, {w - w2} cols)"
         )
     arr_cropped = arr[:h2, :w2]
+    from .gpu_backend import gpu_rebin_mean_2d
+
+    gpu_binned = gpu_rebin_mean_2d(arr_cropped, factor)
+    if gpu_binned is not None:
+        return gpu_binned
     return np.nanmean(
         arr_cropped.reshape(h2 // factor, factor, w2 // factor, factor),
         axis=(1, 3),
@@ -91,6 +96,33 @@ def rebin_mean_2d(arr: np.ndarray, factor: int) -> np.ndarray:
 def summarize_array_stats(arr: np.ndarray) -> str:
     """Return a one-line summary of array statistics."""
     a = np.asarray(arr)
+    from .gpu_backend import get_cupy
+
+    cp = get_cupy() if a.size >= 16384 else None
+    if cp is not None:
+        try:
+            d_a = cp.asarray(a, dtype=cp.float64)
+            finite = cp.isfinite(d_a)
+            total = int(d_a.size)
+            finite_n = int(cp.count_nonzero(finite))
+            nan_n = int(cp.count_nonzero(cp.isnan(d_a)))
+            posinf_n = int(cp.count_nonzero(cp.isposinf(d_a)))
+            neginf_n = int(cp.count_nonzero(cp.isneginf(d_a)))
+            nonfinite_n = total - finite_n
+            counts = (
+                f"nan={nan_n}, posinf={posinf_n}, neginf={neginf_n}, "
+                f"nonfinite={nonfinite_n}"
+            )
+            if finite_n == 0:
+                return f"shape={a.shape}, finite=0/{total}, {counts}"
+            vals = d_a[finite]
+            return (
+                f"shape={a.shape}, finite={finite_n}/{total}, {counts}, "
+                f"min={float(cp.min(vals)):.4g}, max={float(cp.max(vals)):.4g}, "
+                f"mean={float(cp.mean(vals)):.4g}, std={float(cp.std(vals)):.4g}"
+            )
+        except Exception:
+            pass
     finite = np.isfinite(a)
     total = int(a.size)
     finite_n = int(np.count_nonzero(finite))

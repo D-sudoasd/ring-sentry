@@ -32,6 +32,7 @@ import fabio
 import numpy as np
 
 from core.constants import APP_VERSION as RINGSENTRY_APP_VERSION
+from core.gpu_backend import get_cupy, gpu_near_bright_mask, recommended_io_workers
 try:
     from core.output_safety import is_reparse_point
 except ImportError:
@@ -145,7 +146,8 @@ class ProcessConfig:
                 "directory and retain the source detector data."
             )
         self.radius = max(1, int(self.radius))
-        self.workers = max(1, int(self.workers))
+        raw_workers = int(self.workers)
+        self.workers = recommended_io_workers() if raw_workers == 0 else max(1, raw_workers)
         self.minor_zero_pixel_threshold = max(0, int(self.minor_zero_pixel_threshold))
         return self
 
@@ -818,6 +820,19 @@ def replacement_for_dtype(dtype, value: Union[int, float]):
 
 
 def array_stats(data) -> tuple[float, float, float, str, str]:
+    cp = get_cupy() if getattr(data, "size", 0) >= 65536 else None
+    if cp is not None:
+        try:
+            d = cp.asarray(data)
+            return (
+                float(cp.min(d)),
+                float(cp.max(d)),
+                float(cp.mean(d, dtype=cp.float64)),
+                str(data.dtype),
+                str(tuple(data.shape)),
+            )
+        except Exception:
+            pass
     return (
         float(np.min(data)),
         float(np.max(data)),
@@ -827,9 +842,12 @@ def array_stats(data) -> tuple[float, float, float, str, str]:
     )
 
 
-def near_bright_mask(data, zero_mask, bright_threshold: int, radius: int):
+def near_bright_mask(data, zero_mask, bright_threshold: int, radius: int, *, device: Optional[str] = "auto"):
     if data.ndim != 2:
         raise ValueError("near_bright mode requires a 2D detector image.")
+    gpu_mask = gpu_near_bright_mask(data, zero_mask, bright_threshold, radius, device=device)
+    if gpu_mask is not None:
+        return gpu_mask
     bright = data >= bright_threshold
     near = np.zeros(data.shape, dtype=bool)
     h, w = data.shape
