@@ -94,9 +94,16 @@ def rebin_mean_2d(arr: np.ndarray, factor: int) -> np.ndarray:
     valid = ~np.isnan(blocks)
     cnt = np.sum(valid, axis=(1, 3))
     out_dtype = np.float32 if arr_cropped.dtype == np.float32 else np.float64
-    tot = np.sum(np.where(valid, blocks, 0), axis=(1, 3), dtype=out_dtype)
+    mixed_inf = np.any(np.isposinf(blocks), axis=(1, 3)) & np.any(np.isneginf(blocks), axis=(1, 3))
+    if np.any(mixed_inf):
+        safe_blocks = np.where(valid & (~mixed_inf[:, None, :, None]), blocks, 0)
+        tot = np.sum(safe_blocks, axis=(1, 3), dtype=out_dtype)
+    else:
+        tot = np.sum(np.where(valid, blocks, 0), axis=(1, 3), dtype=out_dtype)
     out = np.full(cnt.shape, np.nan, dtype=out_dtype)
     nz = cnt > 0
+    if np.any(mixed_inf):
+        nz = nz & (~mixed_inf)
     out[nz] = tot[nz] / cnt[nz]
     return out
 

@@ -25,6 +25,7 @@ from .gpu_backend import (
     get_cupy,
     gpu_hot_pixel_replace,
     gpu_hot_pixel_replace_device,
+    gpu_disabled,
     gpu_nanpercentiles_device,
     gpu_rebin_mean_2d_device,
     run_vram_batched,
@@ -97,7 +98,8 @@ def _hot_pixel_replace(
     if not np.any(active):
         return a
     pad = w // 2
-    ap = np.pad(a, ((pad, pad), (pad, pad)), mode='reflect')
+    a_clean = a if np.all(active) else np.where(active, a, np.float32(np.nan))
+    ap = np.pad(a_clean, ((pad, pad), (pad, pad)), mode='reflect')
 
     try:
         sw = np.lib.stride_tricks.sliding_window_view(ap, (w, w))
@@ -692,8 +694,7 @@ def _apply_processing_impl(
                 raise ValueError(
                     "\u767E\u5206\u4F4D\u4E0A\u9650\u5FC5\u987B >= \u767E\u5206\u4F4D\u4E0B\u9650"
                 )
-            lo_v = float(np.nanpercentile(arr, lo_q))
-            hi_v = float(np.nanpercentile(arr, hi_q))
+            lo_v, hi_v = (float(v) for v in np.percentile(arr[valid], [lo_q, hi_q]))
             if lo_v <= hi_v:
                 arr = np.clip(arr, lo_v, hi_v)
 
@@ -704,9 +705,13 @@ def _apply_processing_impl(
             logger.info("Negative clipping: %d pixels set to 0", negative_n)
         arr = np.where(arr < 0, 0.0, arr)
 
-    # 10. Hot pixel suppression (keeps explicit OpenCL path when requested).
+    # 10. Hot pixel suppression (keeps OpenCL path on explicit OpenCL or CuPy-less auto/gpu hosts).
     if hot_pixel_enable:
-        hot_dev = device if _effective_device(device) == "opencl" else "cpu"
+        eff_dev = _effective_device(device)
+        if cp is None and not gpu_disabled(device) and eff_dev in ("auto", "gpu", "opencl"):
+            hot_dev = "opencl" if eff_dev == "opencl" else device
+        else:
+            hot_dev = "cpu"
         arr = _hot_pixel_replace(
             arr, window=hot_pixel_window, sigma=hot_pixel_sigma, device=hot_dev
         )

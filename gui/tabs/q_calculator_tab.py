@@ -202,15 +202,15 @@ class QCalculatorTab(ttk.Frame):
         self._syncing_energy_wl: bool = False
         self._presets: dict[str, dict] = {k: dict(v) for k, v in BEAMLINE_PRESETS.items()}
         self._create_widgets()
+        # Load default preset
+        self.load_preset("BL19B2 (SAXS)")
+        self._sync_energy_from_wavelength()
+        self.run_calculation()
 
     def _preset_store(self) -> dict[str, dict]:
         if not hasattr(self, "_presets") or self._presets is None:
             self._presets = {k: dict(v) for k, v in BEAMLINE_PRESETS.items()}
         return self._presets
-        # Load default preset
-        self.load_preset("BL19B2 (SAXS)")
-        self._sync_energy_from_wavelength()
-        self.run_calculation()
     # ------------------------------------------------------------------ UI
     def _create_widgets(self):
         paned = ttk.PanedWindow(self, orient=tk.HORIZONTAL)

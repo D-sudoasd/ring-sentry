@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import threading
 from types import SimpleNamespace
+import warnings
 
 import numpy as np
 import pytest
@@ -467,3 +468,100 @@ def test_scan_cbf_dir_parallel_workers_preserves_sorted_order(tmp_path: Path):
     cfg = ProcessConfig(input_dir=in_dir, output_dir=tmp_path / "cbf_out", workers=4).normalized()
     results = scan_cbf_dir_for_overexposure(in_dir, cfg)
     assert [Path(r.input_file).name for r in results] == sorted(names)
+
+
+@pytest.mark.parametrize("dev", ["auto", "opencl", "cupy"])
+def test_mixed_nan_and_inf_cpu_gpu_parity_zero_runtime_warnings(dev: str):
+    # Small mixed NaN / +inf / -inf / finite array (including inf-padded finite interior)
+    small = np.pad(np.full((4, 4), 10.0, dtype=np.float32), ((1, 1), (1, 1)), constant_values=np.inf)
+    small[0, 0] = np.nan
+    small[0, 1] = -np.inf
+    small[2, 2] = 500.0  # hot pixel surrounded by finite neighbors
+
+    # Larger array exceeding AUTO thresholds for hot_pixel & percentile clipping
+    large = np.arange(131_072, dtype=np.float32).reshape(256, 512)
+    large[0, 0] = np.inf
+    large[0, 1] = -np.inf
+    large[0, 2] = np.nan
+    large[128, 256] = 1_000_000.0
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for window in (3, 5):
+            cpu_hp_s = apply_processing(small, hot_pixel_enable=True, hot_pixel_window=window, device="cpu")
+            gpu_hp_s = apply_processing(small, hot_pixel_enable=True, hot_pixel_window=window, device=dev)
+            np.testing.assert_allclose(gpu_hp_s, cpu_hp_s, rtol=1e-5, atol=1e-5, equal_nan=True)
+
+            cpu_hp_l = apply_processing(large, hot_pixel_enable=True, hot_pixel_window=window, device="cpu")
+            gpu_hp_l = apply_processing(large, hot_pixel_enable=True, hot_pixel_window=window, device=dev)
+            np.testing.assert_allclose(gpu_hp_l, cpu_hp_l, rtol=1e-5, atol=1e-5, equal_nan=True)
+
+        # Percentile clipping with +/-inf must clip finite pixels without RuntimeWarning
+        pclip_small = np.arange(64, dtype=np.float32).reshape(8, 8)
+        pclip_small[0, 0] = np.inf
+        pclip_small[0, 1] = -np.inf
+        pclip_small[0, 2] = np.nan
+        cpu_pc_s = apply_processing(pclip_small, pclip_low=1.0, pclip_high=99.0, device="cpu")
+        gpu_pc_s = apply_processing(pclip_small, pclip_low=1.0, pclip_high=99.0, device=dev)
+        np.testing.assert_allclose(gpu_pc_s, cpu_pc_s, rtol=1e-5, atol=1e-5, equal_nan=True)
+        assert float(np.nanmax(cpu_pc_s)) < 63.0
+
+        cpu_pc_l = apply_processing(large, pclip_low=1.0, pclip_high=99.0, device="cpu")
+        gpu_pc_l = apply_processing(large, pclip_low=1.0, pclip_high=99.0, device=dev)
+        np.testing.assert_allclose(gpu_pc_l, cpu_pc_l, rtol=1e-5, atol=1e-5, equal_nan=True)
+
+        # Rebin with both +inf and -inf in the same block yields NaN without RuntimeWarning
+        rebin_mixed = np.ones((256, 512), dtype=np.float32)
+        rebin_mixed[0, 0] = np.inf
+        rebin_mixed[0, 1] = -np.inf
+        rebin_mixed[2, 2] = np.inf  # +inf-only block stays +inf
+        with device_context("cpu"):
+            reb_cpu = rebin_mean_2d(rebin_mixed, 2)
+        with device_context(dev):
+            reb_gpu = rebin_mean_2d(rebin_mixed, 2)
+        np.testing.assert_allclose(reb_gpu, reb_cpu, rtol=1e-6, atol=1e-6, equal_nan=True)
+        assert np.isnan(reb_cpu[0, 0])
+        assert np.isposinf(reb_cpu[1, 1])
+
+
+def test_opencl_hot_pixel_fallback_on_cupyless_host(monkeypatch):
+    from core import processing as proc_mod
+
+    monkeypatch.setattr(proc_mod, "get_cupy", lambda *_a, **_k: None)
+    monkeypatch.setattr(gpu_backend, "get_cupy", lambda *_a, **_k: None)
+
+    calls: list[str | None] = []
+    orig_hot = proc_mod._hot_pixel_replace
+
+    def spy_hot(arr, window=3, sigma=8.0, device="auto"):
+        calls.append(device)
+        return orig_hot(arr, window=window, sigma=sigma, device=device)
+
+    monkeypatch.setattr(proc_mod, "_hot_pixel_replace", spy_hot)
+
+    large = _make_diffraction_frame((256, 256))
+    out_auto = apply_processing(large, hot_pixel_enable=True, device="auto")
+    out_gpu = apply_processing(large, hot_pixel_enable=True, device="gpu")
+    out_cpu = apply_processing(large, hot_pixel_enable=True, device="cpu")
+    assert calls == ["auto", "gpu", "cpu"]
+    np.testing.assert_allclose(out_auto, out_cpu, rtol=1e-5, atol=1e-5, equal_nan=True)
+    np.testing.assert_allclose(out_gpu, out_cpu, rtol=1e-5, atol=1e-5, equal_nan=True)
+
+    # Confirm OpenCL runtime actually handled the large auto/gpu hot-pixel call (not CPU)
+    ocl_calls: list[str | None] = []
+    orig_ocl = gpu_backend.get_opencl_runtime
+
+    def spy_ocl(device=None):
+        ocl_calls.append(device)
+        return orig_ocl(device)
+
+    monkeypatch.setattr(gpu_backend, "get_opencl_runtime", spy_ocl)
+    apply_processing(large, hot_pixel_enable=True, device="auto")
+    apply_processing(large, hot_pixel_enable=True, device="gpu")
+    assert ocl_calls == ["auto", "gpu"]
+
+    # Tiny array under auto still respects HOT_PIXEL_AUTO_MIN_PIXELS threshold
+    small = _make_diffraction_frame((64, 64))
+    ocl_calls.clear()
+    apply_processing(small, hot_pixel_enable=True, device="auto")
+    assert ocl_calls == []

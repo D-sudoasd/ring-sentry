@@ -431,6 +431,18 @@ class QCalculatorRegressionTests(unittest.TestCase):
         app._on_tree_select()
         self.assertAlmostEqual(app._selected_q_nm, 0.1)
 
+    def test_q_calculator_tab_init_loads_default_preset_and_runs_calc(self):
+        root = self._hidden_root()
+        app = SimpleNamespace(log=lambda *_args, **_kwargs: None, _load_config_raw=lambda: {})
+        tab = QCalculatorTab(root, app)
+        self.assertEqual(
+            tab.vars["distance_mm"].get(),
+            str(BEAMLINE_PRESETS["BL19B2 (SAXS)"]["distance_mm"]),
+        )
+        self.assertEqual(tab.vars["distance_mm"].get(), "3055.18")
+        self.assertGreater(len(tab.result_data), 0)
+        self.assertGreater(len(tab.tree.get_children()), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
