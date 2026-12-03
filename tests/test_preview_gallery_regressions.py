@@ -95,9 +95,8 @@ class PreviewGalleryRegressionTests(unittest.TestCase):
         with patch(
             "gui.preview.load_image",
             return_value=np.zeros((10, 10), dtype=np.float32),
-        ) as load_image:
-            with patch("gui.preview.messagebox.showerror"):
-                show_preview(app, target_file=second)
+        ) as load_image, patch("gui.preview.messagebox.showerror"):
+            show_preview(app, target_file=second)
 
         load_image.assert_called_once_with(second, "/entry/data/data")
 

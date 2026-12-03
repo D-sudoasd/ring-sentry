@@ -53,7 +53,7 @@ def test_launcher_skips_broken_first_python_on_path(tmp_path, launcher_name):
         directory.mkdir()
 
     _copy_launcher(launch_dir, launcher_name)
-    shutil.copy2(Path(os.environ["SystemRoot"]) / "System32" / "where.exe", tools_dir)
+    shutil.copy2(Path(os.environ["SYSTEMROOT"]) / "System32" / "where.exe", tools_dir)
     (bad_dir / "py.cmd").write_text("@exit /b 1\n", encoding="ascii")
     (bad_dir / "python.cmd").write_text("@exit /b 1\n", encoding="ascii")
     (good_dir / "python.cmd").write_text(
@@ -66,7 +66,7 @@ def test_launcher_skips_broken_first_python_on_path(tmp_path, launcher_name):
     env["PYTHONPATH"] = str(ROOT)
     env["LocalAppData"] = str(tmp_path / "local-app-data-without-python")
     result = subprocess.run(
-        [os.environ["ComSpec"], "/d", "/c", str(launch_dir / launcher_name), "--check"],
+        [os.environ["COMSPEC"], "/d", "/c", str(launch_dir / launcher_name), "--check"],
         cwd=launch_dir,
         env=env,
         capture_output=True,
@@ -94,7 +94,7 @@ def test_launcher_skips_version_ok_interpreter_with_missing_dependencies(
         directory.mkdir()
 
     _copy_launcher(launch_dir, launcher_name)
-    shutil.copy2(Path(os.environ["SystemRoot"]) / "System32" / "where.exe", tools_dir)
+    shutil.copy2(Path(os.environ["SYSTEMROOT"]) / "System32" / "where.exe", tools_dir)
     (bad_dir / "python.cmd").write_text(
         "@if defined RINGSENTRY_LAUNCHER_PROBE_SEEN exit /b 1\r\n"
         "@set RINGSENTRY_LAUNCHER_PROBE_SEEN=1\r\n"
@@ -112,7 +112,7 @@ def test_launcher_skips_version_ok_interpreter_with_missing_dependencies(
     env["LocalAppData"] = str(tmp_path / "local-app-data-without-python")
     env.pop("RINGSENTRY_LAUNCHER_PROBE_SEEN", None)
     result = subprocess.run(
-        [os.environ["ComSpec"], "/d", "/c", str(launch_dir / launcher_name), "--check"],
+        [os.environ["COMSPEC"], "/d", "/c", str(launch_dir / launcher_name), "--check"],
         cwd=launch_dir,
         env=env,
         capture_output=True,

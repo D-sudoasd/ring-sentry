@@ -6,12 +6,14 @@ io_tab
     Tab 1: Input/Output — directory selection, file list, HDF5 path.
 processing_tab
     Tab 2: Preprocessing — dark/flat/mask, ROI, intensity controls.
-output_tab
-    Tab 3: Output Format — format selection, XY options, overwrite.
+quality_tab
+    Tab 3: Automatic QC — image quality diagnostics and recommendations.
 overexposure_tab
-    CBF overexposure repair — scan, dry-run, repair, and QC reports.
+    Tab 4: CBF Overexposure Repair — scan, dry-run, repair, and QC reports.
+output_tab
+    Tab 5: Output Format — format selection, XY/PNG options, overwrite.
 geometry_tab
-    Tab 4: Geometry Transforms — rotation, flip, binning, normalization.
+    Tab 6: Geometry Transforms — rotation, flip, binning, normalization.
 q_calculator_tab
-    Tab 5: Q Calculator — Q / 2θ / pixel conversion with detector view.
+    Tab 7: Q Calculator — Q / 2θ / pixel conversion with detector view.
 """
