@@ -236,7 +236,10 @@ class IOTab(ttk.Frame):
         """Apply a selected preset immediately so visible fields stay in sync."""
         preset = self.workflow_preset_var.get()
         try:
-            self.app._apply_workflow_preset()
+            try:
+                self.app._apply_workflow_preset(log_applied=False)
+            except TypeError:
+                self.app._apply_workflow_preset()
         except Exception as exc:
             self.app.log(f"\u5DE5\u4F5C\u6D41\u9884\u8BBE\u5E94\u7528\u5931\u8D25 ({preset}): {exc}")
             return

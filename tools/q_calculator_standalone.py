@@ -217,6 +217,7 @@ class AdvancedQApp(tk.Tk):
         self.entries: dict[str, ttk.Entry] = {}
         self.result_data: list[dict] = []
         self._plot_rings: list[dict] = []
+        self._tree_row_lookup: dict[str, dict] = {}
         self._selected_q_nm: float | None = None
         self._help_tips: list[HoverTip] = []
 
@@ -496,6 +497,24 @@ class AdvancedQApp(tk.Tk):
     def _q_unit_factor_from_nm(self) -> float:
         return 0.1 if self.vars["q_unit"].get() == "Å^-1" else 1.0
 
+    @staticmethod
+    def _ring_in_detector(
+        r_px: float, det_w: float, det_h: float, center_x: float, center_y: float
+    ) -> bool:
+        values = (r_px, det_w, det_h, center_x, center_y)
+        if not all(math.isfinite(float(value)) for value in values):
+            return False
+        if r_px < 0 or det_w <= 0 or det_h <= 0:
+            return False
+        nx, ny = min(max(center_x, 0.0), det_w), min(max(center_y, 0.0), det_h)
+        min_radius = math.hypot(nx - center_x, ny - center_y)
+        max_radius = max(
+            math.hypot(x - center_x, y - center_y)
+            for x, y in ((0.0, 0.0), (det_w, 0.0), (0.0, det_h), (det_w, det_h))
+        )
+        tol = max(1e-9, 1e-9 * max(1.0, r_px, max_radius))
+        return min_radius - tol <= r_px <= max_radius + tol
+
     def get_params(self) -> dict | None:
         for k in self.entries:
             self._set_entry_valid(k, True)
@@ -617,30 +636,57 @@ class AdvancedQApp(tk.Tk):
         self.tree.delete(*self.tree.get_children())
         self.result_data = []
         self._plot_rings = []
+        self._tree_row_lookup = {}
         self._selected_q_nm = None
 
         for q_nm in q_vals_nm:
             r_mm, r_px, two_th, valid = DiffractionModel.q_to_radius(
                 q_nm, float(p["wavelength_A"]), float(p["distance_mm"]), float(p["pixel_size_mm"])
             )
+            d_A = DiffractionModel.q_to_d_spacing(q_nm, unit="A")
+            physical_valid = bool(valid)
+            in_detector = physical_valid and self._ring_in_detector(
+                r_px,
+                float(p["det_w"]),
+                float(p["det_h"]),
+                float(p["center_x"]),
+                float(p["center_y"]),
+            )
+            visible = physical_valid and in_detector
             row = dict(
                 q=q_nm,
                 q_display=q_nm * self._q_unit_factor_from_nm(),
                 two_theta=two_th,
+                d_A=d_A,
                 r_mm=r_mm,
                 r_px=r_px,
-                valid=bool(valid),
+                valid=physical_valid,
+                physical_valid=physical_valid,
+                in_detector=in_detector,
+                visible=visible,
             )
             self.result_data.append(row)
 
-            if valid:
-                self.tree.insert("", "end", values=(
+            if physical_valid:
+                iid = self.tree.insert("", "end", values=(
                     f"{row['q_display']:.4g}",
                     f"{two_th:.4f}",
                     f"{r_mm:.2f}",
                     f"{r_px:.2f}",
                 ))
-                self._plot_rings.append(dict(q=q_nm, r_px=r_px, valid=True))
+                self._tree_row_lookup[iid] = row
+                if visible:
+                    self._plot_rings.append(
+                        dict(
+                            q=q_nm,
+                            q_display=row["q_display"],
+                            r_px=r_px,
+                            valid=True,
+                            physical_valid=True,
+                            in_detector=True,
+                            visible=True,
+                        )
+                    )
 
         det_cfg = dict(
             width=float(p["det_w"]), height=float(p["det_h"]),
@@ -716,11 +762,10 @@ class AdvancedQApp(tk.Tk):
         if not sel:
             self._selected_q_nm = None
             return
-        idx = self.tree.index(sel[0])
-        if 0 <= idx < len(self._plot_rings):
-            self._selected_q_nm = float(self._plot_rings[idx]["q"])
-        else:
-            self._selected_q_nm = None
+        row = self._tree_row_lookup.get(sel[0])
+        self._selected_q_nm = (
+            float(row["q"]) if row and row.get("visible", False) else None
+        )
 
         p = self.get_params()
         if not p:
@@ -740,8 +785,18 @@ class AdvancedQApp(tk.Tk):
         if not path:
             return
         df = pd.DataFrame(self.result_data)
-        df = df[["q", "q_display", "two_theta", "r_mm", "r_px", "valid"]]
-        df.rename(columns={"q": "q_nm^-1", "q_display": f"q_{self.vars['q_unit'].get()}"}, inplace=True)
+        cols = [
+            "q", "q_display", "two_theta", "d_A",
+            "r_mm", "r_px", "valid", "physical_valid", "in_detector",
+        ]
+        df = df[[c for c in cols if c in df.columns]]
+        u = self.vars["q_unit"].get()
+        df.rename(columns={"q": "q_nm^-1", "d_A": "d(A)"}, inplace=True)
+        if "q_display" in df.columns:
+            if u == "nm^-1":
+                df.drop(columns=["q_display"], inplace=True)
+            else:
+                df.rename(columns={"q_display": f"q_{u}"}, inplace=True)
         df.to_csv(path, index=False)
         messagebox.showinfo("Success", f"Saved CSV:\n{path}")
 

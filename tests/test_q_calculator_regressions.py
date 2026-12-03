@@ -311,12 +311,137 @@ class QCalculatorRegressionTests(unittest.TestCase):
         tab._sync_energy_from_wavelength = mock.Mock()
         tab.run_calculation = mock.Mock()
 
-        with mock.patch.dict(BEAMLINE_PRESETS, {}, clear=False):
-            tab.load_config({"wavelength_A": "0.5"})
+        tab.load_config({"wavelength_A": "0.5"})
 
-            self.assertEqual(BEAMLINE_PRESETS["Saved beamline"], preset)
-            self.assertEqual(tab.vars["wavelength_A"].get(), "0.5")
-            tab.run_calculation.assert_called_once_with()
+        self.assertEqual(tab._presets["Saved beamline"], preset)
+        self.assertNotIn("Saved beamline", BEAMLINE_PRESETS)
+        self.assertEqual(tab.vars["wavelength_A"].get(), "0.5")
+        tab.run_calculation.assert_called_once_with()
+
+    def test_standalone_q_calculator_export_csv_both_units(self):
+        from tools.q_calculator_standalone import AdvancedQApp
+
+        class Var:
+            def __init__(self, value):
+                self.value = value
+
+            def get(self):
+                return self.value
+
+        app = AdvancedQApp.__new__(AdvancedQApp)
+        app.result_data = [{
+            "q": 1.0,
+            "q_display": 1.0,
+            "two_theta": 1.0,
+            "d_A": 6.28,
+            "r_mm": 2.0,
+            "r_px": 20.0,
+            "valid": True,
+            "physical_valid": True,
+            "in_detector": True,
+        }]
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path_nm = Path(tmp_dir) / "q_nm.csv"
+            app.vars = {"q_unit": Var("nm^-1")}
+            with mock.patch("tools.q_calculator_standalone.filedialog.asksaveasfilename", return_value=str(path_nm)), \
+                    mock.patch("tools.q_calculator_standalone.messagebox.showinfo"):
+                app.export_csv()
+            with path_nm.open(newline="", encoding="utf-8") as handle:
+                header_nm = next(csv.reader(handle))
+            self.assertEqual(len(header_nm), len(set(header_nm)))
+            self.assertEqual(header_nm.count("q_nm^-1"), 1)
+
+            path_ang = Path(tmp_dir) / "q_ang.csv"
+            app.vars = {"q_unit": Var("Å^-1")}
+            app.result_data[0]["q_display"] = 0.1
+            with mock.patch("tools.q_calculator_standalone.filedialog.asksaveasfilename", return_value=str(path_ang)), \
+                    mock.patch("tools.q_calculator_standalone.messagebox.showinfo"):
+                app.export_csv()
+            with path_ang.open(newline="", encoding="utf-8") as handle:
+                header_ang = next(csv.reader(handle))
+            self.assertIn("q_nm^-1", header_ang)
+            self.assertIn("q_Å^-1", header_ang)
+
+    def test_standalone_q_calculator_tree_select_and_ring_in_detector(self):
+        from tools.q_calculator_standalone import AdvancedQApp
+
+        class FakeText:
+            def get(self, *_args):
+                return ""
+
+        class FakeTree:
+            def __init__(self):
+                self.rows = []
+                self._sel = ()
+
+            def get_children(self):
+                return tuple(f"row-{i}" for i in range(1, len(self.rows) + 1))
+
+            def delete(self, *_args):
+                self.rows.clear()
+
+            def insert(self, _parent, _index, **kwargs):
+                self.rows.append(kwargs)
+                return f"row-{len(self.rows)}"
+
+            def selection(self):
+                return self._sel
+
+        class FakePlot:
+            def __init__(self):
+                self.calls = []
+
+            def draw_scene(self, *args, **kwargs):
+                self.calls.append((args, kwargs))
+
+        class FakeStatus:
+            def __init__(self):
+                self.value = ""
+
+            def set(self, value):
+                self.value = value
+
+        root = self._hidden_root()
+        app = AdvancedQApp.__new__(AdvancedQApp)
+        app.vars = self._string_vars(root)
+        app.entries = {}
+        app.q_text = FakeText()
+        app.tree = FakeTree()
+        app.plot_panel = FakePlot()
+        app.status_var = FakeStatus()
+        app.result_data = []
+        app._plot_rings = []
+        app._tree_row_lookup = {}
+        app._selected_q_nm = None
+
+        app.run_calculation()
+        self.assertEqual(len(app.result_data), 2)
+        self.assertTrue(app.result_data[0]["in_detector"])
+        self.assertFalse(app.result_data[1]["in_detector"])
+        self.assertEqual(len(app._plot_rings), 1)
+        self.assertEqual(len(app.tree.rows), 2)
+
+        # Selecting the out-of-detector row clears selection instead of indexing past _plot_rings
+        app.tree._sel = ("row-2",)
+        app._on_tree_select()
+        self.assertIsNone(app._selected_q_nm)
+
+        app.tree._sel = ("row-1",)
+        app._on_tree_select()
+        self.assertAlmostEqual(app._selected_q_nm, 0.1)
+
+    def test_q_calculator_tab_init_loads_default_preset_and_runs_calc(self):
+        root = self._hidden_root()
+        app = SimpleNamespace(log=lambda *_args, **_kwargs: None, _load_config_raw=lambda: {})
+        tab = QCalculatorTab(root, app)
+        self.assertEqual(
+            tab.vars["distance_mm"].get(),
+            str(BEAMLINE_PRESETS["BL19B2 (SAXS)"]["distance_mm"]),
+        )
+        self.assertEqual(tab.vars["distance_mm"].get(), "3055.18")
+        self.assertGreater(len(tab.result_data), 0)
+        self.assertGreater(len(tab.tree.get_children()), 0)
 
 
 if __name__ == "__main__":

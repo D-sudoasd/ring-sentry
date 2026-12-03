@@ -146,7 +146,8 @@ def analyze_image_quality(
         inf_count = int(np.count_nonzero(np.isinf(a)))
         zero_count = int(np.count_nonzero(a == 0))
         negative_count = int(np.count_nonzero(finite_mask & (a < 0)))
-        values = _finite_values(a.astype(np.float64, copy=False))
+        a_f64 = a.astype(np.float64, copy=False)
+        values = _finite_values(a_f64)
 
         stats = {
             "total_pixels": total,
@@ -177,7 +178,7 @@ def analyze_image_quality(
                 "dynamic_range": vmax - vmin,
                 "suspected_extreme_count": _suspected_extreme_count(values),
                 "isolated_extreme_count": _isolated_extreme_count(
-                    a.astype(np.float64, copy=False), values
+                    a_f64, values
                 ),
             })
         else:

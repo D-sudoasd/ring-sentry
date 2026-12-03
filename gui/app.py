@@ -3,7 +3,9 @@
 import os
 import sys
 import json
+import logging
 import math
+import tempfile
 import threading
 import concurrent.futures
 from pathlib import Path
@@ -12,6 +14,7 @@ from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, messagebox
 
+from core.gpu_backend import recommended_io_workers
 from gui.styles import apply_theme, configure_styles
 from gui.windowing import fit_window_to_screen
 from gui.tabs.io_tab import IOTab
@@ -52,6 +55,8 @@ from gui.run_outcomes import (
     is_manual_review_log,
     normalize_preflight_sample_count,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class App(tk.Tk):
@@ -310,7 +315,7 @@ class App(tk.Tk):
             )
 
     # --- Workflow Preset ---
-    def _apply_workflow_preset(self):
+    def _apply_workflow_preset(self, *, log_applied: bool = True):
         preset = self.io_tab.workflow_preset_var.get()
         if preset == "Custom":
             return
@@ -360,7 +365,8 @@ class App(tk.Tk):
             p.min_intensity_var.set("")
             p.max_intensity_var.set("")
 
-        self.log(f"\u5DF2\u5E94\u7528\u5DE5\u4F5C\u6D41\u9884\u8BBE: {preset}")
+        if log_applied:
+            self.log(f"\u5DF2\u5E94\u7528\u5DE5\u4F5C\u6D41\u9884\u8BBE: {preset}")
         self.io_tab.workflow_preset_var.set("Custom")
 
     # --- Preflight Checks ---
@@ -1410,7 +1416,7 @@ class App(tk.Tk):
             io._update_selected_files_summary()
 
             self.log_panel.max_thr_var.set(
-                config.get('max_threads', os.cpu_count() or 4)
+                config.get('max_threads', recommended_io_workers(max_cap=16))
             )
             io.h5_path_var.set(config.get('h5_path', DEFAULT_H5_PATH))
             p.roi_var.set(config.get('roi', ''))
@@ -1553,6 +1559,42 @@ class App(tk.Tk):
         except Exception as e:
             self._report_config_save_error(e)
 
+    @staticmethod
+    def _safe_int_var(var, default: int) -> int:
+        try:
+            return int(var.get())
+        except (tk.TclError, ValueError, TypeError):
+            return int(default)
+
+    @staticmethod
+    def _safe_float_var(var, default: float) -> float:
+        try:
+            val = float(var.get())
+            return val if math.isfinite(val) else float(default)
+        except (tk.TclError, ValueError, TypeError):
+            return float(default)
+
+    @staticmethod
+    def _write_json_atomic(path_str: str, data: dict) -> None:
+        cfg_path = Path(path_str)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{cfg_path.name}.",
+            suffix=".tmp",
+            dir=str(cfg_path.parent),
+        )
+        os.close(fd)
+        try:
+            with open(tmp_name, 'w', encoding='utf-8') as f:
+                json.dump(data, f, indent=4, ensure_ascii=False)
+            os.replace(tmp_name, str(cfg_path))
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
     def _save_config_impl(self):
         io = self.io_tab
         p = self.processing_tab
@@ -1576,7 +1618,9 @@ class App(tk.Tk):
             'input_dir': io.dir_var.get(),
             'selected_files': list(self.selected_files),
             'output_dir': io.outdir_var.get(),
-            'max_threads': self.log_panel.max_thr_var.get(),
+            'max_threads': App._safe_int_var(
+                self.log_panel.max_thr_var, recommended_io_workers(max_cap=16)
+            ),
             'h5_path': io.h5_path_var.get(),
             'roi': p.roi_var.get(),
             'formats': {fmt: var.get() for fmt, var in o.format_vars.items()},
@@ -1584,7 +1628,7 @@ class App(tk.Tk):
                 'header': o.xy_header.get(),
                 'one_based': o.xy_one_based.get(),
                 'skip_zeros': o.xy_skip_zeros.get(),
-                'zero_tol': o.xy_zero_tol.get(),
+                'zero_tol': App._safe_float_var(o.xy_zero_tol, 0.0),
                 'y_axis_origin': o.xy_y_axis_origin_var.get(),
             },
             'png_options': {
@@ -1592,13 +1636,13 @@ class App(tk.Tk):
                 'vmin': o.png_min_var.get(),
                 'vmax': o.png_max_var.get(),
                 'colormap': o.png_colormap_var.get(),
-                'dpi': o.png_dpi_var.get(),
+                'dpi': App._safe_int_var(o.png_dpi_var, 300),
                 'preset': o.plot_export_preset_var.get(),
             },
             'overwrite': o.overwrite_var.get(),
             'lossless_matrix': o.lossless_matrix_var.get(),
             'workflow_preset': io.workflow_preset_var.get(),
-            'bg_offset': p.bg_offset_var.get(),
+            'bg_offset': App._safe_float_var(p.bg_offset_var, 0.0),
             'clip_negative': p.clip_negative_var.get(),
             'mask_nonzero_is_invalid': p.mask_nonzero_is_invalid_var.get(),
             'min_intensity': p.min_intensity_var.get(),
@@ -1606,15 +1650,15 @@ class App(tk.Tk):
             'rotate_deg': g.rotate_var.get(),
             'flip_x': g.flip_x_var.get(),
             'flip_y': g.flip_y_var.get(),
-            'bin_factor': g.bin_factor_var.get(),
+            'bin_factor': App._safe_int_var(g.bin_factor_var, 1),
             'norm_mode': g.norm_mode_var.get(),
             'pclip_low': g.pclip_low_var.get(),
             'pclip_high': g.pclip_high_var.get(),
             'intensity_transform': g.intensity_transform_var.get(),
-            'gamma': g.gamma_var.get(),
+            'gamma': App._safe_float_var(g.gamma_var, 1.0),
             'hot_pixel_enable': g.hot_pixel_enable_var.get(),
-            'hot_pixel_window': g.hot_pixel_window_var.get(),
-            'hot_pixel_sigma': g.hot_pixel_sigma_var.get(),
+            'hot_pixel_window': App._safe_int_var(g.hot_pixel_window_var, 3),
+            'hot_pixel_sigma': App._safe_float_var(g.hot_pixel_sigma_var, 8.0),
             'dark_frame_path': dark_path,
             'flat_frame_path': flat_path,
             'flat_is_dark_subtracted': p.flat_is_dark_subtracted_var.get(),
@@ -1623,8 +1667,7 @@ class App(tk.Tk):
             'q_calc_custom_presets': self._load_config_raw().get('q_calc_custom_presets', {}),
         }
         try:
-            with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
-                json.dump(config, f, indent=4, ensure_ascii=False)
+            App._write_json_atomic(CONFIG_FILE, config)
         except Exception as e:
             raise RuntimeError(f"保存配置错误: {e}") from e
 
@@ -1634,8 +1677,10 @@ class App(tk.Tk):
             if os.path.exists(CONFIG_FILE):
                 with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
                     return json.load(f)
-        except Exception:
-            pass
+        except FileNotFoundError:
+            return {}
+        except Exception as exc:
+            logger.debug("Failed to read config.json (%s): %s", CONFIG_FILE, exc)
         return {}
 
     def _update_config_value(self, key, value):
@@ -1643,8 +1688,7 @@ class App(tk.Tk):
         try:
             config = self._load_config_raw()
             config[key] = value
-            with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
-                json.dump(config, f, indent=4, ensure_ascii=False)
+            self._write_json_atomic(CONFIG_FILE, config)
         except Exception as e:
             self._report_config_save_error(e)
             raise

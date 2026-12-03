@@ -157,27 +157,14 @@ def _normalize_loaded_array(arr: np.ndarray, file: Path) -> np.ndarray:
     return arr
 
 
-def _load_hdf5_dataset(file: Path, h5_path: str):
-    """Load a dataset from an HDF5 file."""
-    h5py = _lazy_import_h5py()
-    with h5py.File(file, 'r') as hf:
-        if not h5_path:
-            raise ValueError("HDF5 \u8DEF\u5F84\u4E0D\u80FD\u4E3A\u7A7A")
-        path_parts = [p for p in h5_path.split('/') if p]
-        current = hf
-        for part in path_parts:
-            if part not in current:
-                available = list(current.keys())
-                raise ValueError(
-                    f"HDF5 \u8DEF\u5F84 '{h5_path}' \u5728 {file} \u4E2D\u672A\u627E\u5230\u3002"
-                    f"'{part}' \u4E0D\u5B58\u5728\u3002\u53EF\u7528\u9879: {available}"
-                )
-            current = current[part]
-        if not isinstance(current, h5py.Dataset):
-            raise ValueError(
-                f"HDF5 \u8DEF\u5F84 '{h5_path}' \u5728 {file} \u4E2D\u4E0D\u662F\u6570\u636E\u96C6"
-            )
-        return current[()]
+def _resolve_h5_dataset(h5_path: str) -> str:
+    """Normalize an HDF5 dataset path; empty falls back to default, '/' or whitespace raises."""
+    if h5_path is None or h5_path == "":
+        return DEFAULT_H5_PATH.lstrip("/")
+    stripped = str(h5_path).strip().lstrip("/")
+    if not stripped:
+        raise ValueError(f"Invalid HDF5 dataset path: {h5_path!r}")
+    return stripped
 
 
 def _load_with_fabio(file: Path) -> Tuple[np.ndarray, Dict[str, Any]]:
@@ -224,7 +211,7 @@ def load_image_with_info(
 ) -> Dict[str, Any]:
     """Load image data and return dict with 'data' and 'metadata'."""
     from .edf_io import read_edf
-    from .stacked_hdf5 import finite_nframes, read_frame as read_hdf5_frame
+    from .stacked_hdf5 import read_frame_with_nframes
 
     kind = sniff_file_kind(file)
     metadata: Dict[str, Any] = {
@@ -243,13 +230,12 @@ def load_image_with_info(
     elif kind == 'edf':
         arr = read_edf(file)
     elif kind == 'hdf5':
-        nframes = finite_nframes(file, dataset=h5_path.lstrip("/") if h5_path else "entry/data/data")
+        dataset = _resolve_h5_dataset(h5_path)
+        arr, nframes = read_frame_with_nframes(
+            file, int(frame_index), channel=int(channel), dataset=dataset
+        )
         metadata["nframes"] = nframes
-        arr = read_hdf5_frame(file, int(frame_index), channel=int(channel), dataset=h5_path.lstrip("/") if h5_path else "entry/data/data")
-    elif kind == 'cbf':
-        arr, fabio_meta = _load_with_fabio(file)
-        metadata.update(fabio_meta)
-    elif kind == 'fabio':
+    elif kind in ('cbf', 'fabio'):
         arr, fabio_meta = _load_with_fabio(file)
         metadata.update(fabio_meta)
     else:

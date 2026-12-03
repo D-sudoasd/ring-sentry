@@ -170,9 +170,8 @@ class ProcessingPipelineTests(unittest.TestCase):
             np.lib.stride_tricks,
             "sliding_window_view",
             side_effect=MemoryError,
-        ):
-            with self.assertRaises(MemoryError):
-                apply_processing(raw, hot_pixel_enable=True)
+        ), self.assertRaises(MemoryError):
+            apply_processing(raw, hot_pixel_enable=True)
 
 
 if __name__ == "__main__":

@@ -27,7 +27,9 @@
     "scale": "linear",
     "vmin": "",
     "vmax": "",
-    "colormap": "viridis"
+    "colormap": "viridis",
+    "dpi": 300,
+    "preset": "Raw inspection"
   },
   "overwrite": false,
   "lossless_matrix": true,

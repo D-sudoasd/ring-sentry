@@ -17,6 +17,7 @@ import csv
 import hashlib
 import html
 import json
+import logging
 import os
 import re
 import shutil
@@ -32,11 +33,22 @@ import fabio
 import numpy as np
 
 from core.constants import APP_VERSION as RINGSENTRY_APP_VERSION
-from core.gpu_backend import get_cupy, gpu_near_bright_mask, recommended_io_workers
+from core.gpu_backend import (
+    ARRAY_STATS_AUTO_MIN_PIXELS,
+    _VALIDATION_ERRORS,
+    _free_cupy_pool,
+    _is_oom_error,
+    _should_use_gpu,
+    get_cupy,
+    gpu_near_bright_mask,
+    recommended_io_workers,
+)
 try:
     from core.output_safety import is_reparse_point
 except ImportError:
     from core.output_safety import _is_reparse_point as is_reparse_point
+
+logger = logging.getLogger(__name__)
 
 
 SOFTWARE_NAME = "RingSentry"
@@ -354,7 +366,7 @@ def software_identity_dict() -> dict[str, str]:
 
 def config_from_dict(d: dict) -> ProcessConfig:
     meta_d = d.get("metadata") or {}
-    meta = ProjectMetadata(**{k: meta_d.get(k, "") for k in ProjectMetadata.__dataclass_fields__.keys()})
+    meta = ProjectMetadata(**{k: meta_d.get(k, "") for k in ProjectMetadata.__dataclass_fields__})
     kwargs = dict(d)
     kwargs["input_dir"] = Path(kwargs.get("input_dir", ""))
     kwargs["output_dir"] = Path(kwargs.get("output_dir", ""))
@@ -819,11 +831,11 @@ def replacement_for_dtype(dtype, value: Union[int, float]):
     return float(value)
 
 
-def array_stats(data) -> tuple[float, float, float, str, str]:
+def array_stats(data, *, device: Optional[str] = None) -> tuple[float, float, float, str, str]:
     arr = np.asarray(data)
     if arr.size == 0:
         return (float("nan"), float("nan"), float("nan"), str(arr.dtype), str(tuple(arr.shape)))
-    cp = get_cupy() if arr.size >= 65536 else None
+    cp = get_cupy(device) if _should_use_gpu(arr.size, device, min_auto_pixels=ARRAY_STATS_AUTO_MIN_PIXELS) else None
     if cp is not None:
         try:
             d = cp.asarray(np.ascontiguousarray(arr))
@@ -834,8 +846,12 @@ def array_stats(data) -> tuple[float, float, float, str, str]:
                 str(arr.dtype),
                 str(tuple(arr.shape)),
             )
-        except Exception:
-            pass
+        except _VALIDATION_ERRORS:
+            raise
+        except Exception as exc:
+            if _is_oom_error(exc):
+                _free_cupy_pool(cp)
+            logger.warning("GPU array_stats failed; falling back to CPU: %s", exc)
     return (
         float(np.min(arr)),
         float(np.max(arr)),
@@ -2967,14 +2983,28 @@ def scan_cbf_dir_for_overexposure(data_dir: Path, cfg: ProcessConfig,
     data_dir = Path(data_dir).expanduser().resolve()
     scan_cfg = clone_config_for_dir(cfg, data_dir, data_dir / AUTO_OUTPUT_DIR_NAME, dry_run=False)
     files = direct_cbf_files(data_dir)
-    results = []
     total = len(files)
-    for i, src in enumerate(files, 1):
-        result = scan_file(src, scan_cfg)
-        results.append(result)
-        if progress_callback:
-            progress_callback(i, total, result)
-    return results
+    if scan_cfg.workers <= 1 or total <= 1:
+        results: list[FileResult] = []
+        for i, src in enumerate(files, 1):
+            result = scan_file(src, scan_cfg)
+            results.append(result)
+            if progress_callback:
+                progress_callback(i, total, result)
+        return results
+
+    ordered: list[Optional[FileResult]] = [None] * total
+    done = 0
+    with ThreadPoolExecutor(max_workers=scan_cfg.workers) as ex:
+        fut_to_idx = {ex.submit(scan_file, src, scan_cfg): idx for idx, src in enumerate(files)}
+        for fut in as_completed(fut_to_idx):
+            idx = fut_to_idx[fut]
+            result = fut.result()
+            ordered[idx] = result
+            done += 1
+            if progress_callback:
+                progress_callback(done, total, result)
+    return [res for res in ordered if res is not None]
 
 
 def copy_unmodified_from_scan_result(src: Path, cfg: ProcessConfig, scan_result: FileResult) -> FileResult:

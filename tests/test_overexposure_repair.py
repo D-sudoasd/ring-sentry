@@ -468,9 +468,8 @@ class OverexposureRepairTests(unittest.TestCase):
                 repair,
                 "read_image_data",
                 return_value=(None, expected.astype(np.float32)),
-            ):
-                with self.assertRaisesRegex(ValueError, "Dtype changed"):
-                    repair.validate_readback(path, expected, original, target_mask)
+            ), self.assertRaisesRegex(ValueError, "Dtype changed"):
+                repair.validate_readback(path, expected, original, target_mask)
 
     def test_strict_cleanup_verification_rejects_dtype_change(self):
         original = np.array([[1, 0]], dtype=np.int32)
@@ -689,9 +688,8 @@ class OverexposureRepairTests(unittest.TestCase):
                 repair,
                 "is_windows_reparse_point",
                 side_effect=lambda path: Path(path).resolve() == output_dir.resolve(),
-            ):
-                with self.assertRaisesRegex(ValueError, "reparse-point"):
-                    repair.output_path_for(source, cfg)
+            ), self.assertRaisesRegex(ValueError, "reparse-point"):
+                repair.output_path_for(source, cfg)
 
     def test_validation_index_rejects_same_stat_content_tampering(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -934,9 +932,8 @@ class OverexposureRepairTests(unittest.TestCase):
                 repair,
                 "is_windows_reparse_point",
                 side_effect=lambda path: Path(path) == output_dir,
-            ) as reparse_check:
-                with self.assertRaisesRegex(ValueError, "reparse-point"):
-                    repair.clean_auto_output_dir(output_dir, source_dir)
+            ) as reparse_check, self.assertRaisesRegex(ValueError, "reparse-point"):
+                repair.clean_auto_output_dir(output_dir, source_dir)
 
             reparse_check.assert_any_call(output_dir)
             self.assertTrue(generated_cbf.exists())
