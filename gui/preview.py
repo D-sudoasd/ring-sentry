@@ -363,6 +363,7 @@ def _present_preview_window(app, snapshot, payload):
     try:
         Figure, FigureCanvasTkAgg = _lazy_import_matplotlib()
         import matplotlib
+        import matplotlib.patches as patches
         apply_matplotlib_style(matplotlib, preset="raw_inspection")
 
         win = tk.Toplevel(app)
@@ -492,7 +493,6 @@ def _present_preview_window(app, snapshot, payload):
 
         def _draw_roi_rect(ax):
             if roi:
-                import matplotlib.patches as patches
                 rect = patches.Rectangle(
                     (roi[0], roi[1]), roi[2], roi[3],
                     linewidth=2, edgecolor='r', facecolor='none',
@@ -621,6 +621,7 @@ def _present_preview_window(app, snapshot, payload):
             )
 
             fig.clear()
+            line_artists.clear()
             ax_raw = fig.add_subplot(131)
             ax_proc = fig.add_subplot(132)
             ax_profile = fig.add_subplot(133)
@@ -725,7 +726,6 @@ def _present_preview_window(app, snapshot, payload):
                     current_rect[0].remove()
                 except Exception:
                     pass
-            import matplotlib.patches as patches
             if event.xdata is None or event.ydata is None:
                 return
             x1, y1 = roi_data['start']

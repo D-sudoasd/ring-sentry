@@ -200,7 +200,13 @@ class QCalculatorTab(ttk.Frame):
         self._tree_row_lookup: dict[str, dict] = {}
         self._selected_q_nm: float | None = None
         self._syncing_energy_wl: bool = False
+        self._presets: dict[str, dict] = {k: dict(v) for k, v in BEAMLINE_PRESETS.items()}
         self._create_widgets()
+
+    def _preset_store(self) -> dict[str, dict]:
+        if not hasattr(self, "_presets") or self._presets is None:
+            self._presets = {k: dict(v) for k, v in BEAMLINE_PRESETS.items()}
+        return self._presets
         # Load default preset
         self.load_preset("BL19B2 (SAXS)")
         self._sync_energy_from_wavelength()
@@ -233,13 +239,14 @@ class QCalculatorTab(ttk.Frame):
         # -- Preset --
         lf_preset = ttk.LabelFrame(left, text="  Beamline Preset / \u7ebf\u7ad9\u9884\u8bbe  ", padding=8)
         lf_preset.pack(fill="x", padx=4, pady=(0, 6))
-        self.vars["preset"] = tk.StringVar(value=list(BEAMLINE_PRESETS.keys())[0])
+        presets = self._preset_store()
+        self.vars["preset"] = tk.StringVar(value=list(presets.keys())[0])
 
         preset_row = ttk.Frame(lf_preset)
         preset_row.pack(fill="x")
         self.cb_preset = ttk.Combobox(
             preset_row, textvariable=self.vars["preset"],
-            values=list(BEAMLINE_PRESETS.keys()), state="readonly", width=28,
+            values=list(presets.keys()), state="readonly", width=28,
         )
         self.cb_preset.pack(side="left", fill="x", expand=True)
         self.cb_preset.bind(
@@ -857,9 +864,10 @@ class QCalculatorTab(ttk.Frame):
     # ------------------------------------------------------------------ presets
 
     def load_preset(self, name: str):
-        if name not in BEAMLINE_PRESETS:
+        presets = self._preset_store()
+        if name not in presets:
             return
-        p = BEAMLINE_PRESETS[name]
+        p = presets[name]
         for k, v in p.items():
             if k in self.vars:
                 self.vars[k].set(str(v))
@@ -890,8 +898,9 @@ class QCalculatorTab(ttk.Frame):
             det_h=int(p["det_h"]),
         )
 
-        BEAMLINE_PRESETS[name] = preset_data
-        self.cb_preset.configure(values=list(BEAMLINE_PRESETS.keys()))
+        presets = self._preset_store()
+        presets[name] = preset_data
+        self.cb_preset.configure(values=list(presets.keys()))
         self.vars["preset"].set(name)
 
         custom = self._custom_presets_from_config(self.app._load_config_raw())
@@ -910,12 +919,13 @@ class QCalculatorTab(ttk.Frame):
         return custom
 
     def _load_custom_presets(self, cfg: dict):
+        presets = self._preset_store()
         custom = self._custom_presets_from_config(cfg)
         for name, data in custom.items():
             if isinstance(name, str) and name.strip() and isinstance(data, dict):
-                BEAMLINE_PRESETS[name] = dict(data)
+                presets[name] = dict(data)
         if custom:
-            self.cb_preset.configure(values=list(BEAMLINE_PRESETS.keys()))
+            self.cb_preset.configure(values=list(presets.keys()))
 
     # ------------------------------------------------------------------ auto-detect
 

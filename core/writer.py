@@ -38,6 +38,29 @@ def _nonfinite_replacement_note(arr: np.ndarray, fmt: str) -> Optional[str]:
     )
 
 
+def _prepare_matrix_payload(
+    arr: np.ndarray,
+    preserve_dtype: bool,
+    fmt: str,
+) -> Tuple[np.ndarray, Optional[str]]:
+    """Prepare an array and optional non-finite replacement note in a single scan."""
+    arr = np.asarray(arr)
+    export_arr = arr if preserve_dtype else arr.astype(np.float32, copy=False)
+    if fmt in ('npy', 'edf', 'tif'):
+        return export_arr, None
+
+    note = _nonfinite_replacement_note(export_arr, fmt)
+    if note:
+        logger.warning(note)
+        export_arr = np.nan_to_num(
+            export_arr,
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+    return export_arr, note
+
+
 def _export_array_for_matrix(
     arr: np.ndarray,
     preserve_dtype: bool,
@@ -49,20 +72,8 @@ def _export_array_for_matrix(
     Text matrix formats replace non-finite values with 0.0 for compatibility
     and log the exact replacement counts.
     """
-    arr = np.asarray(arr)
-    export_arr = arr if preserve_dtype else arr.astype(np.float32, copy=False)
-    if fmt in ('npy', 'edf', 'tif'):
-        return export_arr
-
-    note = _nonfinite_replacement_note(export_arr, fmt)
-    if note:
-        logger.warning(note)
-    return np.nan_to_num(
-        export_arr,
-        nan=0.0,
-        posinf=0.0,
-        neginf=0.0,
-    )
+    export_arr, _note = _prepare_matrix_payload(arr, preserve_dtype, fmt)
+    return export_arr
 
 
 def _tiff_imagej_supported_dtype(dtype: np.dtype) -> bool:
@@ -100,9 +111,8 @@ def _prepare_tiff_array(
         original_dtype = str(arr.dtype)
         if arr.dtype.kind in ("i", "u"):
             if arr.size:
-                finite_arr = arr[np.isfinite(arr)] if arr.dtype.kind == "f" else arr
-                min_value = int(np.min(finite_arr))
-                max_value = int(np.max(finite_arr))
+                min_value = int(np.min(arr))
+                max_value = int(np.max(arr))
             else:
                 min_value = 0
                 max_value = 0
@@ -192,12 +202,7 @@ def _save_matrix(
     metadata: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Save 2D array as a matrix file (EDF/TIFF/NPY/DAT/CSV)."""
-    replacement_note = None
-    source_arr = np.asarray(arr)
-    if fmt in ('dat', 'csv'):
-        export_source = source_arr if preserve_dtype else source_arr.astype(np.float32, copy=False)
-        replacement_note = _nonfinite_replacement_note(export_source, fmt)
-    arr = _export_array_for_matrix(
+    arr, replacement_note = _prepare_matrix_payload(
         arr,
         preserve_dtype=preserve_dtype,
         fmt=fmt,
