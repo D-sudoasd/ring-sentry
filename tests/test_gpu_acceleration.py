@@ -346,3 +346,124 @@ def test_multithreaded_gpu_and_opencl_execution_is_thread_safe(dev: str):
         np.testing.assert_allclose(proc, expected_cpu[idx], rtol=1e-5, atol=1e-5, equal_nan=True)
         assert np.array_equal(nb, expected_nb)
         assert finite_n == 128 * 128 - 1
+
+
+def test_fused_cuda_hot_pixel_3x3_and_tiled_window5_match_cpu():
+    frame_small = _make_diffraction_frame((256, 256))
+    for w in (3, 5):
+        res_gpu = gpu_hot_pixel_replace(frame_small, window=w, sigma=8.0, device="cupy")
+        assert res_gpu is not None
+        out_gpu, cnt_gpu = res_gpu
+        out_cpu = apply_processing(
+            frame_small, hot_pixel_enable=True, hot_pixel_window=w, hot_pixel_sigma=8.0, device="cpu"
+        )
+        np.testing.assert_allclose(out_gpu, out_cpu, rtol=1e-5, atol=1e-5, equal_nan=True)
+        assert cnt_gpu >= 4
+
+    frame_large = _make_diffraction_frame((512, 512))
+    out_auto = apply_processing(
+        frame_large, hot_pixel_enable=True, hot_pixel_window=3, hot_pixel_sigma=8.0, device="auto"
+    )
+    out_cpu_lg = apply_processing(
+        frame_large, hot_pixel_enable=True, hot_pixel_window=3, hot_pixel_sigma=8.0, device="cpu"
+    )
+    np.testing.assert_allclose(out_auto, out_cpu_lg, rtol=1e-5, atol=1e-5, equal_nan=True)
+
+
+def test_gpu_resident_apply_processing_and_batch_cache_match_cpu():
+    raw = _make_diffraction_frame((256, 256))
+    dark = np.full_like(raw, 4.0)
+    flat = np.full_like(raw, 5.2)
+    flat[0, 0] = 4.0
+    mask = np.zeros(raw.shape, dtype=np.uint8)
+    mask[20:24, 20:24] = 1
+    kwargs = dict(
+        dark_frame=dark,
+        flat_frame=flat,
+        flat_is_dark_subtracted=False,
+        roi=(8, 8, 224, 224),
+        mask_frame=mask,
+        bg_offset=1.5,
+        min_intensity=-10.0,
+        max_intensity=30000.0,
+        pclip_low=0.5,
+        pclip_high=99.5,
+        clip_negative=True,
+        hot_pixel_enable=True,
+        hot_pixel_window=3,
+        hot_pixel_sigma=8.0,
+        rotate_deg="90",
+        flip_x=True,
+        bin_factor=2,
+        intensity_transform="log1p",
+        gamma=1.15,
+        norm_mode="minmax",
+    )
+    out_cupy = apply_processing(raw, device="cupy", **kwargs)
+    out_cpu = apply_processing(raw, device="cpu", **kwargs)
+    assert np.array_equal(np.isnan(out_cupy), np.isnan(out_cpu))
+    np.testing.assert_allclose(out_cupy, out_cpu, rtol=1e-5, atol=1e-5, equal_nan=True)
+
+    frames = [raw + float(i) for i in range(4)]
+    batch_cupy = apply_processing_batch(frames, device="cupy", max_batch=2, **kwargs)
+    batch_cpu = apply_processing_batch(frames, device="cpu", max_batch=2, **kwargs)
+    for g, c in zip(batch_cupy, batch_cpu):
+        np.testing.assert_allclose(g, c, rtol=1e-5, atol=1e-5, equal_nan=True)
+
+
+def test_full_gpu_detect_ring_outliers_handles_neg_zero_nan_mask():
+    img = _make_diffraction_frame((256, 256))
+    img[3, 3] = -0.0
+    img[3, 4] = 0.0
+    img[4, 4] = np.inf
+    mask = np.zeros(img.shape, dtype=bool)
+    mask[0:8, 0:8] = True
+    out_gpu = detect_ring_outliers(img, 128.0, 128.0, radial_bins=128, sigma=6.0, mask=mask, device="cupy")
+    out_cpu = detect_ring_outliers(img, 128.0, 128.0, radial_bins=128, sigma=6.0, mask=mask, device="cpu")
+    assert np.array_equal(out_gpu, out_cpu)
+    assert not np.any(out_gpu[mask])
+
+
+def test_auto_threshold_vs_explicit_device_bypass_and_fallback_logging(caplog, monkeypatch):
+    small = np.ones((64, 64), dtype=np.float32)
+    small[10, 10] = 9999.0
+    # Under auto, tiny arrays stay on CPU (below calibrated thresholds)
+    assert gpu_hot_pixel_replace(small, device="auto") is None
+    assert gpu_nanpercentiles(small, [1.0, 99.0], device="auto") is None
+    assert gpu_backend.gpu_analyze_quality_stats(small, device="auto") is None
+    assert gpu_backend.gpu_near_bright_mask(small, small == 0, 100.0, 2, device="auto") is None
+
+    # Explicit GPU device bypasses auto size thresholds
+    assert gpu_hot_pixel_replace(small, device="cupy") is not None
+    assert gpu_nanpercentiles(small, [1.0, 99.0], device="cupy") is not None
+    assert gpu_backend.gpu_analyze_quality_stats(small, device="cupy") is not None
+
+    # Explicit cupy does not silently fall back to opencl
+    assert gpu_backend.select_discrete_opencl_device("cupy") is None
+
+    # Non-OOM GPU runtime failure logs warning and falls back to CPU
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("synthetic gpu failure")
+
+    monkeypatch.setattr(gpu_backend, "gpu_hot_pixel_replace_device", boom)
+    with caplog.at_level("WARNING", logger="core.gpu_backend"):
+        res = gpu_hot_pixel_replace(small, device="cupy")
+    assert res is None
+    assert any("synthetic gpu failure" in rec.message for rec in caplog.records)
+
+
+def test_scan_cbf_dir_parallel_workers_preserves_sorted_order(tmp_path: Path):
+    from fabio.cbfimage import cbfimage
+    from core.overexposure_repair import scan_cbf_dir_for_overexposure
+
+    in_dir = tmp_path / "cbf_in"
+    in_dir.mkdir()
+    names = ["scan_003.cbf", "scan_001.cbf", "scan_002.cbf", "scan_004.cbf"]
+    for name in names:
+        arr = np.full((16, 16), 10, dtype=np.int32)
+        arr[4, 4] = 0
+        cbfimage(data=arr).write(str(in_dir / name))
+
+    cfg = ProcessConfig(input_dir=in_dir, output_dir=tmp_path / "cbf_out", workers=4).normalized()
+    results = scan_cbf_dir_for_overexposure(in_dir, cfg)
+    assert [Path(r.input_file).name for r in results] == sorted(names)

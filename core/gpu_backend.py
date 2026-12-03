@@ -30,6 +30,28 @@ _VALIDATION_ERRORS = (ValueError, TypeError, KeyError, IndexError, FileNotFoundE
 T = TypeVar("T")
 
 AUTO_GPU_MIN_PIXELS = 4096
+HOT_PIXEL_AUTO_MIN_PIXELS = 16_384
+DETECT_RING_AUTO_MIN_PIXELS = 32_768
+QUALITY_AUTO_MIN_PIXELS = 131_072
+NEAR_BRIGHT_AUTO_MIN_PIXELS = 131_072
+PERCENTILE_AUTO_MIN_PIXELS = 131_072
+REBIN_AUTO_MIN_PIXELS = 131_072
+ARRAY_STATS_AUTO_MIN_PIXELS = 2_097_152
+
+
+def _should_use_gpu(
+    n_pixels: int,
+    device: Optional[str] = None,
+    *,
+    min_auto_pixels: int = AUTO_GPU_MIN_PIXELS,
+) -> bool:
+    """Return True when the array size and device preference qualify for GPU execution."""
+    if int(n_pixels) <= 0 or gpu_disabled(device):
+        return False
+    eff = _effective_device(device)
+    if eff in {"gpu", "cuda", "cupy", "opencl"}:
+        return True
+    return int(n_pixels) >= int(min_auto_pixels)
 
 
 def reset_gpu_cache() -> None:
@@ -139,7 +161,10 @@ def get_cupy(device: Optional[str] = None) -> Any:
             if int(cp.cuda.runtime.getDeviceCount()) > 0:
                 _ = cp.zeros(1, dtype=cp.float32)
                 mod = cp
-        except Exception:
+        except ImportError:
+            mod = None
+        except Exception as exc:
+            logger.warning("CuPy initialization failed; falling back: %s", exc)
             mod = None
         _CACHE["cupy"] = mod
         return mod
@@ -148,6 +173,8 @@ def get_cupy(device: Optional[str] = None) -> Any:
 def select_discrete_opencl_device(device: Optional[str] = None) -> Optional[Tuple[int, int, Any]]:
     """Select `(platform_idx, device_idx, cl_device)` for the top-ranked discrete GPU."""
     if gpu_disabled(device):
+        return None
+    if _effective_device(device) in {"cuda", "cupy"}:
         return None
     with _LOCK:
         if "ocl_dev" in _CACHE:
@@ -173,7 +200,10 @@ def select_discrete_opencl_device(device: Optional[str] = None) -> Optional[Tupl
                     if best_score is None or cand > best_score:
                         best_score = cand
                         best = (p_idx, d_idx, dev)
-        except Exception:
+        except ImportError:
+            best = None
+        except Exception as exc:
+            logger.warning("OpenCL device discovery failed; falling back: %s", exc)
             best = None
         _CACHE["ocl_dev"] = best
         return best
@@ -194,7 +224,10 @@ def get_opencl_runtime(device: Optional[str] = None) -> Optional[Tuple[Any, Any,
             ctx = cl.Context([dev])
             queue = cl.CommandQueue(ctx)
             _CACHE["ocl_rt"] = (cl, ctx, queue)
-        except Exception:
+        except ImportError:
+            _CACHE["ocl_rt"] = None
+        except Exception as exc:
+            logger.warning("OpenCL context creation failed; falling back: %s", exc)
             _CACHE["ocl_rt"] = None
         return _CACHE["ocl_rt"]
 
@@ -305,6 +338,7 @@ def run_vram_batched(
                 if cur > 1:
                     chunk = max(1, cur // 2)
                     continue
+            logger.warning("GPU batched execution failed (chunk=%d); falling back to CPU: %s", cur, exc)
             out.extend(cpu_fn(f) for f in sub)
             idx += cur
     return out
@@ -312,9 +346,9 @@ def run_vram_batched(
 
 _OCL_KERNELS_SRC = r"""
 __kernel void near_bright_2d(
-    __global const int* bright,
-    __global const int* zero_mask,
-    __global int* out_mask,
+    __global const uchar* bright,
+    __global const uchar* zero_mask,
+    __global uchar* out_mask,
     const int h,
     const int w,
     const int r
@@ -438,9 +472,102 @@ def _get_ocl_kernels(cl: Any, ctx: Any) -> Optional[Dict[str, Any]]:
                 "hot_pixel_3x3_f32": cl.Kernel(prg, "hot_pixel_3x3_f32"),
             }
             _CACHE["ocl_kernels"] = (ctx, kernels)
-        except Exception:
+        except Exception as exc:
+            logger.warning("OpenCL kernel build failed; falling back: %s", exc)
             _CACHE["ocl_kernels"] = (ctx, None)
         return _CACHE["ocl_kernels"][1]
+
+
+_CUPY_HOT_PIXEL_3X3_SRC = r"""
+extern "C" __global__
+void hot_pixel_3x3_f32(
+    const float* __restrict__ img,
+    float* __restrict__ out,
+    unsigned long long* __restrict__ replaced_count,
+    const int h,
+    const int w,
+    const float sigma_scaled
+) {
+    int x = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int y = (int)(blockIdx.y * blockDim.y + threadIdx.y);
+    if (x >= w || y >= h) return;
+    int idx = y * w + x;
+    float center = img[idx];
+    if (!isfinite(center)) {
+        out[idx] = center;
+        return;
+    }
+    float vals[9];
+    int cnt = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        int yy = y + dy;
+        if (h <= 1) {
+            yy = 0;
+        } else {
+            if (yy < 0) yy = -yy;
+            if (yy >= h) yy = 2 * h - 2 - yy;
+        }
+        for (int dx = -1; dx <= 1; ++dx) {
+            int xx = x + dx;
+            if (w <= 1) {
+                xx = 0;
+            } else {
+                if (xx < 0) xx = -xx;
+                if (xx >= w) xx = 2 * w - 2 - xx;
+            }
+            float v = img[yy * w + xx];
+            if (isfinite(v)) {
+                vals[cnt++] = v;
+            }
+        }
+    }
+    if (cnt == 0) {
+        out[idx] = center;
+        return;
+    }
+    for (int i = 1; i < cnt; ++i) {
+        float key = vals[i];
+        int j = i - 1;
+        while (j >= 0 && vals[j] > key) {
+            vals[j + 1] = vals[j];
+            --j;
+        }
+        vals[j + 1] = key;
+    }
+    float med = (cnt & 1) ? vals[cnt >> 1] : 0.5f * (vals[(cnt >> 1) - 1] + vals[cnt >> 1]);
+    float devs[9];
+    for (int i = 0; i < cnt; ++i) {
+        devs[i] = fabsf(vals[i] - med);
+    }
+    for (int i = 1; i < cnt; ++i) {
+        float key = devs[i];
+        int j = i - 1;
+        while (j >= 0 && devs[j] > key) {
+            devs[j + 1] = devs[j];
+            --j;
+        }
+        devs[j + 1] = key;
+    }
+    float mad = (cnt & 1) ? devs[cnt >> 1] : 0.5f * (devs[(cnt >> 1) - 1] + devs[cnt >> 1]);
+    float thresh = med + sigma_scaled * mad;
+    if (isfinite(thresh) && center > thresh) {
+        out[idx] = med;
+        atomicAdd(replaced_count, 1ULL);
+    } else {
+        out[idx] = center;
+    }
+}
+"""
+
+
+def _get_cupy_hot_pixel_kernel(cp: Any) -> Any:
+    with _LOCK:
+        cached = _CACHE.get("cupy_hot_pixel_3x3")
+        if cached is not None and cached[0] is cp:
+            return cached[1]
+        kern = cp.RawKernel(_CUPY_HOT_PIXEL_3X3_SRC, "hot_pixel_3x3_f32")
+        _CACHE["cupy_hot_pixel_3x3"] = (cp, kern)
+        return kern
 
 
 def _cupy_window_nanmedian(cp: Any, windows: Any, area: int) -> Any:
@@ -457,6 +584,70 @@ def _cupy_window_nanmedian(cp: Any, windows: Any, area: int) -> Any:
     return med.reshape(windows.shape[:2])
 
 
+def gpu_hot_pixel_replace_device(
+    cp: Any,
+    d_arr: Any,
+    window: int = 3,
+    sigma: float = 8.0,
+) -> Tuple[Any, int]:
+    """GPU-resident hot-pixel suppression operating directly on a CuPy 2D array."""
+    if d_arr.ndim != 2:
+        raise ValueError(f"Hot pixel suppression requires a 2D array, got shape={d_arr.shape}")
+    if d_arr.size == 0:
+        return cp.ascontiguousarray(d_arr, dtype=cp.float32), 0
+    w = int(window)
+    if w < 3:
+        w = 3
+    if w % 2 == 0:
+        w += 1
+    sigma_f = float(sigma)
+    if sigma_f <= 0:
+        return cp.ascontiguousarray(d_arr, dtype=cp.float32), 0
+
+    d_full = cp.ascontiguousarray(d_arr, dtype=cp.float32)
+    h, width = d_full.shape
+    if w == 3:
+        d_out = cp.empty_like(d_full)
+        d_cnt = cp.zeros(1, dtype=cp.uint64)
+        kern = _get_cupy_hot_pixel_kernel(cp)
+        block = (16, 16, 1)
+        grid = ((width + 15) // 16, (h + 15) // 16, 1)
+        kern(
+            grid,
+            block,
+            (d_full, d_out, d_cnt, np.int32(h), np.int32(width), np.float32(sigma_f * 1.4826)),
+        )
+        return d_out, int(cp.asnumpy(d_cnt)[0])
+
+    pad = w // 2
+    area = w * w
+    # Tile rows so even 4096x4096 windows=7 stay well within 16 GB VRAM
+    free_b, _ = cp.cuda.runtime.memGetInfo()
+    bytes_per_px = 4 * (3 * area + 8)
+    max_tile_px = max(65536, int((free_b * 0.45) // max(1, bytes_per_px)))
+    tile_rows = max(64, min(h, max_tile_px // max(1, width)))
+
+    d_pad = cp.pad(d_full, ((pad, pad), (pad, pad)), mode="reflect")
+    d_out = d_full.copy()
+    replaced_total = 0
+
+    for y0 in range(0, h, tile_rows):
+        y1 = min(h, y0 + tile_rows)
+        sub_pad = d_pad[y0:y1 + 2 * pad, :]
+        sw = cp.lib.stride_tricks.sliding_window_view(sub_pad, (w, w))
+        med = _cupy_window_nanmedian(cp, sw, area)
+        abs_dev = cp.abs(sw - med[..., None, None])
+        mad = _cupy_window_nanmedian(cp, abs_dev, area)
+        thresh = med + np.float32(sigma_f * 1.4826) * mad
+        sub_orig = d_full[y0:y1, :]
+        hot = cp.isfinite(sub_orig) & cp.isfinite(med) & cp.isfinite(thresh) & (sub_orig > thresh)
+        cnt = int(cp.count_nonzero(hot))
+        if cnt:
+            replaced_total += cnt
+            d_out[y0:y1, :] = cp.where(hot, med, sub_orig)
+    return d_out, replaced_total
+
+
 def gpu_hot_pixel_replace(
     arr: np.ndarray,
     window: int = 3,
@@ -470,7 +661,7 @@ def gpu_hot_pixel_replace(
         raise ValueError(f"Hot pixel suppression requires a 2D array, got shape={raw.shape}")
     if raw.size == 0:
         return np.ascontiguousarray(raw, dtype=np.float32), 0
-    if raw.size < AUTO_GPU_MIN_PIXELS or gpu_disabled(device):
+    if not _should_use_gpu(raw.size, device, min_auto_pixels=HOT_PIXEL_AUTO_MIN_PIXELS):
         return None
     w = int(window)
     if w < 3:
@@ -486,39 +677,15 @@ def gpu_hot_pixel_replace(
     cp = get_cupy(device)
     if cp is not None:
         try:
-            pad = w // 2
-            area = w * w
-            # Tile rows so even 4096x4096 windows=7 stay well within 16 GB VRAM
-            free_b, _ = cp.cuda.runtime.memGetInfo()
-            bytes_per_px = 4 * (3 * area + 8)
-            max_tile_px = max(65536, int((free_b * 0.45) // max(1, bytes_per_px)))
-            tile_rows = max(64, min(h, max_tile_px // max(1, width)))
-
             d_full = cp.asarray(a, dtype=cp.float32)
-            d_pad = cp.pad(d_full, ((pad, pad), (pad, pad)), mode="reflect")
-            d_out = d_full.copy()
-            replaced_total = 0
-
-            for y0 in range(0, h, tile_rows):
-                y1 = min(h, y0 + tile_rows)
-                sub_pad = d_pad[y0:y1 + 2 * pad, :]
-                sw = cp.lib.stride_tricks.sliding_window_view(sub_pad, (w, w))
-                med = _cupy_window_nanmedian(cp, sw, area)
-                abs_dev = cp.abs(sw - med[..., None, None])
-                mad = _cupy_window_nanmedian(cp, abs_dev, area)
-                thresh = med + np.float32(sigma_f * 1.4826) * mad
-                sub_orig = d_full[y0:y1, :]
-                hot = cp.isfinite(sub_orig) & cp.isfinite(med) & cp.isfinite(thresh) & (sub_orig > thresh)
-                cnt = int(cp.count_nonzero(hot))
-                if cnt:
-                    replaced_total += cnt
-                    d_out[y0:y1, :] = cp.where(hot, med, sub_orig)
+            d_out, replaced_total = gpu_hot_pixel_replace_device(cp, d_full, window=w, sigma=sigma_f)
             return cp.asnumpy(d_out).astype(np.float32, copy=False), replaced_total
         except _VALIDATION_ERRORS:
             raise
         except Exception as exc:
             if _is_oom_error(exc):
                 _free_cupy_pool(cp)
+            logger.warning("CuPy hot_pixel_replace failed; falling back: %s", exc)
 
     if w == 3 and h > 0 and width > 0:
         ocl_rt = get_opencl_runtime(device)
@@ -563,9 +730,27 @@ def gpu_hot_pixel_replace(
                     return out, int(np.count_nonzero(flags))
             except _VALIDATION_ERRORS:
                 raise
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("OpenCL hot_pixel_replace failed; falling back to CPU: %s", exc)
     return None
+
+
+def gpu_rebin_mean_2d_device(cp: Any, d_arr: Any, factor: int, *, output_float32: bool = False) -> Optional[Any]:
+    """GPU-resident NaN-excluding 2D block average operating directly on a CuPy 2D array."""
+    h, w = d_arr.shape
+    h2 = (h // factor) * factor
+    w2 = (w // factor) * factor
+    if h2 <= 0 or w2 <= 0:
+        return None
+    d_f64 = d_arr[:h2, :w2].astype(cp.float64, copy=False)
+    blocks = d_f64.reshape(h2 // factor, factor, w2 // factor, factor)
+    valid = ~cp.isnan(blocks)
+    cnt = cp.sum(valid, axis=(1, 3), dtype=cp.float64)
+    tot = cp.sum(cp.where(valid, blocks, 0.0), axis=(1, 3), dtype=cp.float64)
+    mean = cp.where(cnt > 0, tot / cp.where(cnt > 0, cnt, 1.0), cp.nan)
+    if output_float32:
+        mean = mean.astype(cp.float32)
+    return mean
 
 
 def gpu_rebin_mean_2d(arr: np.ndarray, factor: int, *, device: Optional[str] = None) -> Optional[np.ndarray]:
@@ -573,7 +758,7 @@ def gpu_rebin_mean_2d(arr: np.ndarray, factor: int, *, device: Optional[str] = N
     raw = np.asarray(arr)
     if raw.ndim != 2:
         raise ValueError(f"Rebinning requires a 2D array, got shape={raw.shape}")
-    if factor <= 1 or raw.size < AUTO_GPU_MIN_PIXELS:
+    if factor <= 1 or not _should_use_gpu(raw.size, device, min_auto_pixels=REBIN_AUTO_MIN_PIXELS):
         return None
     cp = get_cupy(device)
     if cp is None:
@@ -584,22 +769,33 @@ def gpu_rebin_mean_2d(arr: np.ndarray, factor: int, *, device: Optional[str] = N
         w2 = (w // factor) * factor
         if h2 <= 0 or w2 <= 0:
             return None
-        cropped = np.ascontiguousarray(raw[:h2, :w2], dtype=np.float64)
-        d_a = cp.asarray(cropped, dtype=cp.float64)
-        blocks = d_a.reshape(h2 // factor, factor, w2 // factor, factor)
-        valid = ~cp.isnan(blocks)
-        cnt = cp.sum(valid, axis=(1, 3), dtype=cp.float64)
-        tot = cp.sum(cp.where(valid, blocks, 0.0), axis=(1, 3), dtype=cp.float64)
-        mean = cp.where(cnt > 0, tot / cp.where(cnt > 0, cnt, 1.0), cp.nan)
-        if raw.dtype == np.float32:
-            mean = mean.astype(cp.float32)
+        # Upload in native dtype when float32/float64 (or smaller integer) to avoid 2x H2D traffic
+        cropped = np.ascontiguousarray(raw[:h2, :w2])
+        d_a = cp.asarray(cropped)
+        mean = gpu_rebin_mean_2d_device(cp, d_a, factor, output_float32=(raw.dtype == np.float32))
+        if mean is None:
+            return None
         return cp.asnumpy(mean)
     except _VALIDATION_ERRORS:
         raise
     except Exception as exc:
         if _is_oom_error(exc):
             _free_cupy_pool(cp)
+        logger.warning("GPU rebin_mean_2d failed; falling back to CPU: %s", exc)
         return None
+
+
+def gpu_nanpercentiles_device(cp: Any, d_arr: Any, qs: Sequence[float]) -> Optional[list[float]]:
+    """Compute NaN-ignoring percentiles directly on a GPU-resident CuPy array."""
+    q_list = [float(q) for q in qs]
+    if not q_list or any(not (0.0 <= q <= 100.0) for q in q_list):
+        raise ValueError(f"Percentiles must be finite values in [0, 100], got {qs!r}")
+    d_f64 = d_arr.ravel().astype(cp.float64, copy=False)
+    vals = d_f64[cp.isfinite(d_f64)]
+    if vals.size == 0:
+        return None
+    pct = cp.percentile(vals, q_list)
+    return [float(v) for v in cp.asnumpy(pct).tolist()]
 
 
 def gpu_nanpercentiles(
@@ -613,23 +809,21 @@ def gpu_nanpercentiles(
     if not q_list or any(not (0.0 <= q <= 100.0) for q in q_list):
         raise ValueError(f"Percentiles must be finite values in [0, 100], got {qs!r}")
     raw = np.asarray(arr)
-    if raw.size < AUTO_GPU_MIN_PIXELS:
+    if not _should_use_gpu(raw.size, device, min_auto_pixels=PERCENTILE_AUTO_MIN_PIXELS):
         return None
     cp = get_cupy(device)
     if cp is None:
         return None
     try:
-        d_a = cp.asarray(np.ascontiguousarray(raw, dtype=np.float64)).ravel()
-        vals = d_a[cp.isfinite(d_a)]
-        if vals.size == 0:
-            return None
-        pct = cp.percentile(vals, q_list)
-        return [float(v) for v in cp.asnumpy(pct).tolist()]
+        native = np.ascontiguousarray(raw) if raw.dtype in (np.float32, np.float64) else np.ascontiguousarray(raw, dtype=np.float64)
+        d_a = cp.asarray(native)
+        return gpu_nanpercentiles_device(cp, d_a, q_list)
     except _VALIDATION_ERRORS:
         raise
     except Exception as exc:
         if _is_oom_error(exc):
             _free_cupy_pool(cp)
+        logger.warning("GPU nanpercentiles failed; falling back to CPU: %s", exc)
         return None
 
 
@@ -638,7 +832,7 @@ def gpu_analyze_quality_stats(arr: np.ndarray, *, device: Optional[str] = None) 
     raw = np.asarray(arr)
     if raw.ndim != 2:
         raise ValueError(f"QC expects a 2D image, got shape={raw.shape}")
-    if raw.size < 16384:
+    if not _should_use_gpu(raw.size, device, min_auto_pixels=QUALITY_AUTO_MIN_PIXELS):
         return None
     cp = get_cupy(device)
     if cp is None:
@@ -733,6 +927,7 @@ def gpu_analyze_quality_stats(arr: np.ndarray, *, device: Optional[str] = None) 
     except Exception as exc:
         if _is_oom_error(exc):
             _free_cupy_pool(cp)
+        logger.warning("GPU analyze_quality_stats failed; falling back to CPU: %s", exc)
         return None
 
 
@@ -753,7 +948,7 @@ def gpu_near_bright_mask(
         raise ValueError(f"zero_mask shape {zmask_arr.shape} does not match image shape {data_arr.shape}")
     if data_arr.size == 0:
         return np.zeros(data_arr.shape, dtype=bool)
-    if data_arr.size < AUTO_GPU_MIN_PIXELS or gpu_disabled(device):
+    if not _should_use_gpu(data_arr.size, device, min_auto_pixels=NEAR_BRIGHT_AUTO_MIN_PIXELS):
         return None
     r = max(1, int(radius))
     cp = get_cupy(device)
@@ -775,6 +970,7 @@ def gpu_near_bright_mask(
         except Exception as exc:
             if _is_oom_error(exc):
                 _free_cupy_pool(cp)
+            logger.warning("CuPy near_bright_mask failed; falling back: %s", exc)
 
     ocl_rt = get_opencl_runtime(device)
     if ocl_rt is not None and data_arr.shape[0] > 0 and data_arr.shape[1] > 0:
@@ -784,18 +980,18 @@ def gpu_near_bright_mask(
             kern = None if kernels is None else kernels.get("near_bright_2d")
             if kern is not None:
                 h, w = data_arr.shape
-                bright_i32 = np.ascontiguousarray(data_arr >= bright_threshold, dtype=np.int32)
-                zero_i32 = np.ascontiguousarray(zmask_arr, dtype=np.int32)
-                out_i32 = np.empty((h, w), dtype=np.int32)
+                bright_u8 = np.ascontiguousarray(data_arr >= bright_threshold, dtype=np.uint8)
+                zero_u8 = np.ascontiguousarray(zmask_arr, dtype=np.uint8)
+                out_u8 = np.empty((h, w), dtype=np.uint8)
                 mf = cl.mem_flags
                 with _OCL_EXEC_LOCK:
                     buffers: list[Any] = []
                     try:
-                        b_br = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=bright_i32)
+                        b_br = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=bright_u8)
                         buffers.append(b_br)
-                        b_zr = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=zero_i32)
+                        b_zr = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=zero_u8)
                         buffers.append(b_zr)
-                        b_out = cl.Buffer(ctx, mf.WRITE_ONLY, out_i32.nbytes)
+                        b_out = cl.Buffer(ctx, mf.WRITE_ONLY, out_u8.nbytes)
                         buffers.append(b_out)
                         kern(
                             queue,
@@ -808,7 +1004,7 @@ def gpu_near_bright_mask(
                             np.int32(w),
                             np.int32(r),
                         )
-                        cl.enqueue_copy(queue, out_i32, b_out)
+                        cl.enqueue_copy(queue, out_u8, b_out)
                         queue.finish()
                     finally:
                         for buf in buffers:
@@ -816,12 +1012,21 @@ def gpu_near_bright_mask(
                                 buf.release()
                             except Exception:
                                 pass
-                return out_i32.astype(bool)
+                return out_u8.astype(bool)
         except _VALIDATION_ERRORS:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("OpenCL near_bright_mask failed; falling back to CPU: %s", exc)
     return None
+
+
+def _float32_to_ordered_u32(cp: Any, vals: Any) -> Any:
+    """Map finite float32 values monotonically onto uint32 for packed uint64 radix sort."""
+    v = cp.where(vals == np.float32(0.0), np.float32(0.0), vals).astype(cp.float32, copy=False)
+    u = v.view(cp.uint32)
+    neg = (u >> 31) != 0
+    flip = cp.where(neg, cp.uint32(0xFFFFFFFF), cp.uint32(0x80000000))
+    return u ^ flip
 
 
 def detect_ring_outlier_mask(
@@ -855,30 +1060,58 @@ def detect_ring_outlier_mask(
     if sig <= 0 or a.size == 0:
         return np.zeros((h, w), dtype=bool)
 
-    valid_np = np.isfinite(a)
+    mask_np: Optional[np.ndarray] = None
     if mask is not None:
-        m = np.asarray(mask, dtype=bool)
-        if m.shape != (h, w):
-            raise ValueError(f"Mask shape {m.shape} does not match image shape {(h, w)}")
-        valid_np &= ~m
+        mask_np = np.asarray(mask, dtype=bool)
+        if mask_np.shape != (h, w):
+            raise ValueError(f"Mask shape {mask_np.shape} does not match image shape {(h, w)}")
 
-    cp = get_cupy(device) if a.size >= AUTO_GPU_MIN_PIXELS else None
+    cp = get_cupy(device) if _should_use_gpu(a.size, device, min_auto_pixels=DETECT_RING_AUTO_MIN_PIXELS) else None
     if cp is not None:
         try:
             d_a = cp.asarray(a, dtype=cp.float32)
-            d_valid = cp.asarray(valid_np, dtype=cp.bool_)
+            d_valid = cp.isfinite(d_a)
+            if mask_np is not None:
+                d_valid &= ~cp.asarray(np.ascontiguousarray(mask_np), dtype=cp.bool_)
             yy, xx = cp.indices((h, w), dtype=cp.float32)
             rad = cp.hypot(xx - np.float32(cx), yy - np.float32(cy))
             rmax = float(cp.max(rad))
             if rmax <= 0:
                 return np.zeros((h, w), dtype=bool)
             bin_idx = cp.clip((rad / np.float32(rmax) * nbins).astype(cp.int32), 0, nbins - 1)
-            # Bring compact 1D valid arrays back for exact per-shell sort-based median & MAD
-            v_bins = cp.asnumpy(bin_idx[d_valid])
-            v_vals = cp.asnumpy(d_a[d_valid])
-            ring_med, ring_mad = _per_bin_median_mad(v_bins, v_vals, nbins)
-            d_med = cp.asarray(ring_med, dtype=cp.float32)[bin_idx]
-            d_mad = cp.asarray(ring_mad, dtype=cp.float32)[bin_idx]
+            v_bins = bin_idx[d_valid]
+            v_vals = d_a[d_valid]
+            if v_vals.size == 0:
+                return np.zeros((h, w), dtype=bool)
+
+            # Full-GPU uint64 packed radix sort: (bin_idx << 32) | ordered_float32_bits
+            keys = (v_bins.astype(cp.uint64) << 32) | _float32_to_ordered_u32(cp, v_vals).astype(cp.uint64)
+            order = cp.argsort(keys)
+            sb = v_bins[order]
+            sv = v_vals[order]
+            uniq, starts, counts = cp.unique(sb, return_index=True, return_counts=True)
+            keep = counts >= 5
+            uniq = uniq[keep]
+            starts = starts[keep]
+            counts = counts[keep]
+            if uniq.size == 0:
+                return np.zeros((h, w), dtype=bool)
+
+            mid_lo = starts + (counts - 1) // 2
+            mid_hi = starts + counts // 2
+            ring_med = cp.full(nbins, cp.nan, dtype=cp.float32)
+            ring_med[uniq] = np.float32(0.5) * (sv[mid_lo] + sv[mid_hi])
+
+            devs = cp.abs(sv - ring_med[sb])
+            devs_safe = cp.where(cp.isnan(devs), np.float32(0.0), devs)
+            dev_keys = (sb.astype(cp.uint64) << 32) | _float32_to_ordered_u32(cp, devs_safe).astype(cp.uint64)
+            dev_order = cp.argsort(dev_keys)
+            sd = devs[dev_order]
+            ring_mad = cp.zeros(nbins, dtype=cp.float32)
+            ring_mad[uniq] = np.float32(0.5) * (sd[mid_lo] + sd[mid_hi])
+
+            d_med = ring_med[bin_idx]
+            d_mad = ring_mad[bin_idx]
             tol = np.float32(sig * 1.4826) * d_mad
             outliers = (
                 d_valid
@@ -892,7 +1125,11 @@ def detect_ring_outlier_mask(
         except Exception as exc:
             if _is_oom_error(exc):
                 _free_cupy_pool(cp)
+            logger.warning("GPU detect_ring_outlier_mask failed; falling back to CPU: %s", exc)
 
+    valid_np = np.isfinite(a)
+    if mask_np is not None:
+        valid_np &= ~mask_np
     yy_np, xx_np = np.indices((h, w), dtype=np.float32)
     rad_np = np.hypot(xx_np - np.float32(cx), yy_np - np.float32(cy))
     rmax_np = float(np.max(rad_np)) if rad_np.size else 0.0

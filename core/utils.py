@@ -3,11 +3,14 @@
 from pathlib import Path
 from typing import Optional, Tuple
 
+import logging
 import numpy as np
 
 from .constants import (
     NUMERIC_FRAME_SUFFIX_RE,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def check_disk_space(path: Path, required_bytes: int) -> bool:
@@ -87,10 +90,15 @@ def rebin_mean_2d(arr: np.ndarray, factor: int) -> np.ndarray:
     gpu_binned = gpu_rebin_mean_2d(arr_cropped, factor)
     if gpu_binned is not None:
         return gpu_binned
-    return np.nanmean(
-        arr_cropped.reshape(h2 // factor, factor, w2 // factor, factor),
-        axis=(1, 3),
-    )
+    blocks = arr_cropped.reshape(h2 // factor, factor, w2 // factor, factor)
+    valid = ~np.isnan(blocks)
+    cnt = np.sum(valid, axis=(1, 3))
+    out_dtype = np.float32 if arr_cropped.dtype == np.float32 else np.float64
+    tot = np.sum(np.where(valid, blocks, 0), axis=(1, 3), dtype=out_dtype)
+    out = np.full(cnt.shape, np.nan, dtype=out_dtype)
+    nz = cnt > 0
+    out[nz] = tot[nz] / cnt[nz]
+    return out
 
 
 def _format_summary_stats(
@@ -121,12 +129,20 @@ def _format_summary_stats(
 def summarize_array_stats(arr: np.ndarray) -> str:
     """Return a one-line summary of array statistics."""
     a = np.asarray(arr)
-    from .gpu_backend import _free_cupy_pool, _is_oom_error, get_cupy
+    from .gpu_backend import (
+        ARRAY_STATS_AUTO_MIN_PIXELS,
+        _VALIDATION_ERRORS,
+        _free_cupy_pool,
+        _is_oom_error,
+        _should_use_gpu,
+        get_cupy,
+    )
 
-    cp = get_cupy() if a.size >= 16384 else None
+    cp = get_cupy() if _should_use_gpu(a.size, min_auto_pixels=ARRAY_STATS_AUTO_MIN_PIXELS) else None
     if cp is not None:
         try:
-            d_a = cp.asarray(np.ascontiguousarray(a, dtype=np.float64), dtype=cp.float64)
+            d_raw = cp.asarray(np.ascontiguousarray(a))
+            d_a = d_raw.astype(cp.float64, copy=False)
             finite = cp.isfinite(d_a)
             total = int(d_a.size)
             finite_n = int(cp.count_nonzero(finite))
@@ -148,9 +164,12 @@ def summarize_array_stats(arr: np.ndarray) -> str:
                 float(cp.mean(vals)),
                 float(cp.std(vals)),
             )
+        except _VALIDATION_ERRORS:
+            raise
         except Exception as exc:
             if _is_oom_error(exc):
                 _free_cupy_pool(cp)
+            logger.warning("GPU summarize_array_stats failed; falling back to CPU: %s", exc)
     finite = np.isfinite(a)
     total = int(a.size)
     finite_n = int(np.count_nonzero(finite))

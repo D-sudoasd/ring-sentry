@@ -4,6 +4,7 @@ from datetime import datetime
 import tkinter as tk
 from tkinter import ttk
 
+from core.gpu_backend import recommended_io_workers
 from gui.styles import LOG_BACKGROUND, LOG_FOREGROUND
 from gui.tooltip import ToolTip
 
@@ -27,7 +28,7 @@ class LogPanel(ttk.Frame):
 
         ttk.Label(ctrl_frame, text="\u7EBF\u7A0B\u6570:").grid(row=0, column=0, padx=(0, 5))
         self.max_thr_var = tk.IntVar(
-            value=__import__('os').cpu_count() or 4
+            value=recommended_io_workers(max_cap=16)
         )
         thread_spinbox = ttk.Spinbox(
             ctrl_frame, from_=1, to=64,
