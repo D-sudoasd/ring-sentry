@@ -33,6 +33,7 @@ import fabio
 import numpy as np
 
 from core.constants import APP_VERSION as RINGSENTRY_APP_VERSION
+from core.mask_ops import square_dilation
 from core.gpu_backend import (
     ARRAY_STATS_AUTO_MIN_PIXELS,
     _VALIDATION_ERRORS,
@@ -873,27 +874,10 @@ def near_bright_mask(data, zero_mask, bright_threshold: int, radius: int, *, dev
     gpu_mask = gpu_near_bright_mask(data_arr, zmask_arr, bright_threshold, radius, device=device)
     if gpu_mask is not None:
         return gpu_mask
+    if not zmask_arr.any():
+        return np.zeros_like(zmask_arr)
     bright = data_arr >= bright_threshold
-    near = np.zeros(data_arr.shape, dtype=bool)
-    h, w = data_arr.shape
-    r = max(1, int(radius))
-
-    for dy in range(-r, r + 1):
-        if dy < 0:
-            src_y, dst_y = slice(-dy, h), slice(0, h + dy)
-        elif dy > 0:
-            src_y, dst_y = slice(0, h - dy), slice(dy, h)
-        else:
-            src_y = dst_y = slice(0, h)
-        for dx in range(-r, r + 1):
-            if dx < 0:
-                src_x, dst_x = slice(-dx, w), slice(0, w + dx)
-            elif dx > 0:
-                src_x, dst_x = slice(0, w - dx), slice(dx, w)
-            else:
-                src_x = dst_x = slice(0, w)
-            near[dst_y, dst_x] |= bright[src_y, src_x]
-    return zmask_arr & near
+    return zmask_arr & square_dilation(bright, max(1, int(radius)))
 
 
 def make_target_mask(data, cfg: ProcessConfig):

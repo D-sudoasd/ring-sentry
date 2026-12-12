@@ -632,9 +632,8 @@ class OverexposureRepairTests(unittest.TestCase):
             junction_created = False
             if os.name == "nt":
                 completed = subprocess.run(
-                    ["cmd.exe", "/c", "mklink", "/J", str(junction), str(outside)],
+                    ["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(outside)],
                     capture_output=True,
-                    text=True,
                     check=False,
                 )
                 junction_created = completed.returncode == 0 and junction.is_dir()

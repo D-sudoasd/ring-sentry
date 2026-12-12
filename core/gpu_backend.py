@@ -17,6 +17,8 @@ from typing import Any, Callable, Dict, Optional, Sequence, Tuple, TypeVar
 
 import numpy as np
 
+from core.mask_ops import square_dilation
+
 logger = logging.getLogger(__name__)
 
 _DISABLE_TOKENS = frozenset({"0", "false", "no", "off", "cpu", "none", "disable", "disabled"})
@@ -33,7 +35,8 @@ AUTO_GPU_MIN_PIXELS = 4096
 HOT_PIXEL_AUTO_MIN_PIXELS = 16_384
 DETECT_RING_AUTO_MIN_PIXELS = 32_768
 QUALITY_AUTO_MIN_PIXELS = 131_072
-NEAR_BRIGHT_AUTO_MIN_PIXELS = 131_072
+# Separable CPU dilation wins below a megapixel on the 5060 Ti test system.
+NEAR_BRIGHT_AUTO_MIN_PIXELS = 1_048_576
 PERCENTILE_AUTO_MIN_PIXELS = 131_072
 REBIN_AUTO_MIN_PIXELS = 131_072
 ARRAY_STATS_AUTO_MIN_PIXELS = 2_097_152
@@ -326,6 +329,8 @@ def run_vram_batched(
         sub = frames[idx:idx + cur]
         try:
             batch_res = list(batch_fn(sub, device or "auto"))
+            if len(batch_res) != cur:
+                raise ValueError(f"GPU batch returned {len(batch_res)} results for {cur} frames at index {idx}")
             out.extend(batch_res)
             idx += cur
         except _VALIDATION_ERRORS:
@@ -950,21 +955,15 @@ def gpu_near_bright_mask(
         return np.zeros(data_arr.shape, dtype=bool)
     if not _should_use_gpu(data_arr.size, device, min_auto_pixels=NEAR_BRIGHT_AUTO_MIN_PIXELS):
         return None
-    r = max(1, int(radius))
+    r = min(max(data_arr.shape) - 1, max(1, int(radius)))
     cp = get_cupy(device)
     if cp is not None:
         try:
-            import cupyx.scipy.ndimage as cp_ndimage  # type: ignore[import-not-found]
-
-            d_data = cp.asarray(np.ascontiguousarray(data_arr))
-            d_zero = cp.asarray(np.ascontiguousarray(zmask_arr, dtype=bool), dtype=cp.bool_)
-            if not bool(cp.any(d_zero)):
-                return np.zeros(data_arr.shape, dtype=bool)
-            d_bright = (d_data >= bright_threshold).astype(cp.uint8)
-            if not bool(cp.any(d_bright)):
-                return np.zeros(data_arr.shape, dtype=bool)
-            near = cp_ndimage.maximum_filter(d_bright, size=2 * r + 1, mode="constant", cval=0) > 0
-            return cp.asnumpy(d_zero & near)
+            # Threshold at the input precision and transfer two byte masks.
+            # No scalar CUDA reductions or intermediate device-to-host copies.
+            d_bright = cp.asarray(np.ascontiguousarray(data_arr >= bright_threshold))
+            d_zero = cp.asarray(np.ascontiguousarray(zmask_arr))
+            return cp.asnumpy(d_zero & square_dilation(d_bright, r))
         except _VALIDATION_ERRORS:
             raise
         except Exception as exc:

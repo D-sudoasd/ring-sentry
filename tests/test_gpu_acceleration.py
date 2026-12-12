@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import sys
 import threading
 from types import SimpleNamespace
 import warnings
@@ -50,7 +51,8 @@ def _make_diffraction_frame(shape: tuple[int, int] = (256, 256)) -> np.ndarray:
 
 
 def test_opencl_ranking_selects_discrete_nvidia_over_gfx1036(monkeypatch):
-    import pyopencl as cl
+    cl = SimpleNamespace(device_type=SimpleNamespace(GPU=4))
+    monkeypatch.setitem(sys.modules, "pyopencl", cl)
 
     nvidia = score_opencl_gpu_device(
         platform_name="NVIDIA CUDA",
@@ -92,7 +94,7 @@ def test_opencl_ranking_selects_discrete_nvidia_over_gfx1036(monkeypatch):
         SimpleNamespace(name="AMD Accelerated Parallel Processing", get_devices=lambda: [fake_igpu]),
         SimpleNamespace(name="NVIDIA CUDA", get_devices=lambda: [fake_rtx]),
     ]
-    monkeypatch.setattr(cl, "get_platforms", lambda: fake_platforms)
+    cl.get_platforms = lambda: fake_platforms
     gpu_backend._CACHE.pop("ocl_dev", None)
     try:
         sel = select_discrete_opencl_device("auto")
@@ -107,9 +109,17 @@ def test_default_on_gpu_opencl_tier_and_cpu_fallback(monkeypatch):
     monkeypatch.delenv("RINGSENTRY_GPU", raising=False)
     monkeypatch.delenv("SYNRAD_GPU", raising=False)
     assert not gpu_disabled("auto")
-    assert active_backend_name("auto") in {"cupy", "opencl"}
+    monkeypatch.delenv("RINGSENTRY_DEVICE", raising=False)
+    runtime = {"cupy": object(), "ocl_dev": (0, 0, object()), "ocl_rt": (object(), object(), object())}
+    monkeypatch.setattr(gpu_backend, "_CACHE", runtime)
+    assert active_backend_name("auto") == "cupy"
+    runtime["cupy"] = None
+    assert active_backend_name("auto") == "opencl"
     assert active_backend_name("opencl") == "opencl"
     assert active_backend_name("cpu") == "cpu"
+    runtime["ocl_dev"] = None
+    assert active_backend_name("auto") == "cpu"
+    assert active_backend_name("opencl") == "cpu"
 
     with device_context("cpu"):
         assert gpu_disabled()
@@ -181,7 +191,7 @@ def test_processing_quality_ring_outliers_and_near_bright_match_cpu(dev: str):
     assert bool(nb_gpu[122, 126]) and not bool(nb_gpu[10, 10])
 
 
-def test_vram_batching_oom_halving_and_multithreaded_worker(tmp_path: Path):
+def test_vram_batching_oom_halving_and_multithreaded_worker(tmp_path: Path, monkeypatch):
     frames = [_make_diffraction_frame((128, 128)) for _ in range(5)]
     batch_gpu = apply_processing_batch(frames, hot_pixel_enable=True, device="auto", max_batch=4)
     batch_cpu = apply_processing_batch(frames, hot_pixel_enable=True, device="cpu", max_batch=4)
@@ -197,9 +207,13 @@ def test_vram_batching_oom_halving_and_multithreaded_worker(tmp_path: Path):
             raise MemoryError("Simulated VRAM OutOfMemoryError")
         return [np.asarray(f) + 1.0 for f in sub]
 
-    recovered = run_vram_batched(frames[:4], flaky_batch, lambda f: f + 1.0, device="auto", max_batch=4)
-    assert len(recovered) == 4
-    assert attempts[0] > 1 and 1 in attempts
+    with monkeypatch.context() as m:
+        m.setattr(gpu_backend, "active_backend_name", lambda _: "opencl")
+        m.setattr(gpu_backend, "vram_batch_size", lambda *args, **kwargs: 4)
+        m.setattr(gpu_backend, "get_cupy", lambda _: None)
+        recovered = run_vram_batched(frames[:4], flaky_batch, lambda f: f + 1.0, device="auto", max_batch=4)
+    assert attempts == [4, 2, 1, 1, 1, 1]
+    np.testing.assert_array_equal(recovered, np.asarray(frames[:4]) + 1.0)
 
     cfg_auto = ProcessConfig(input_dir=tmp_path, output_dir=tmp_path / "out", workers=0).normalized()
     assert cfg_auto.workers >= 2
@@ -229,7 +243,7 @@ def test_vram_batching_oom_halving_and_multithreaded_worker(tmp_path: Path):
 
 
 @pytest.mark.parametrize("dev", ["auto", "opencl", "cpu"])
-def test_adversarial_edge_cases_empty_1px_thin_nan_non_contiguous_and_validation(dev: str):
+def test_adversarial_edge_cases_empty_1px_thin_nan_non_contiguous_and_validation(dev: str, monkeypatch):
     # Empty 2D arrays
     empty = np.empty((0, 8), dtype=np.float32)
     assert apply_processing(empty, hot_pixel_enable=True, device=dev).shape == (0, 8)
@@ -307,6 +321,7 @@ def test_adversarial_edge_cases_empty_1px_thin_nan_non_contiguous_and_validation
         return f
 
     if dev != "cpu":
+        monkeypatch.setattr(gpu_backend, "active_backend_name", lambda _: "opencl")
         with pytest.raises(ValueError, match="bad-param"):
             run_vram_batched([valid_img], _fail_val, _mark_cpu, device=dev)
         assert not cpu_called
@@ -315,7 +330,26 @@ def test_adversarial_edge_cases_empty_1px_thin_nan_non_contiguous_and_validation
             run_vram_batched([valid_img], _fail_val, _fail_val, device=dev)
 
 
-def test_device_context_opencl_honored_for_auto_default():
+@pytest.mark.parametrize("count", [1, 3])
+def test_batch_cannot_silently_shift_frame_indices(monkeypatch, count):
+    monkeypatch.setattr(gpu_backend, "active_backend_name", lambda _: "opencl")
+    monkeypatch.setattr(gpu_backend, "vram_batch_size", lambda *args, **kwargs: 2)
+    frames = [np.full((2, 2), i) for i in range(3)]
+    with pytest.raises(ValueError, match="2 frames"):
+        run_vram_batched(frames, lambda sub, _: [sub[0]] * count, lambda f: f, device="opencl")
+
+
+def test_cpu_only_batches_preserve_order_without_gpu_callbacks(monkeypatch):
+    monkeypatch.setattr(gpu_backend, "_CACHE", {"cupy": None, "ocl_dev": None})
+    frames = [np.full((2, 2), i) for i in range(5)]
+    result = run_vram_batched(frames, lambda *_: pytest.fail("unexpected GPU"), lambda f: f + 2)
+    np.testing.assert_array_equal(result, np.asarray(frames) + 2)
+
+
+def test_device_context_opencl_honored_for_auto_default(monkeypatch):
+    runtime = {"cupy": object(), "ocl_dev": (0, 0, object()), "ocl_rt": (object(), object(), object())}
+    monkeypatch.setattr(gpu_backend, "_CACHE", runtime)
+    assert active_backend_name("auto") == "cupy"
     with device_context("opencl"):
         assert active_backend_name("auto") == "opencl"
         assert gpu_backend.get_cupy("auto") is None
@@ -350,6 +384,8 @@ def test_multithreaded_gpu_and_opencl_execution_is_thread_safe(dev: str):
 
 
 def test_fused_cuda_hot_pixel_3x3_and_tiled_window5_match_cpu():
+    if gpu_backend.get_cupy("cupy") is None:
+        pytest.skip("Fused CUDA kernels require a working CUDA device")
     frame_small = _make_diffraction_frame((256, 256))
     for w in (3, 5):
         res_gpu = gpu_hot_pixel_replace(frame_small, window=w, sigma=8.0, device="cupy")
@@ -361,6 +397,8 @@ def test_fused_cuda_hot_pixel_3x3_and_tiled_window5_match_cpu():
         np.testing.assert_allclose(out_gpu, out_cpu, rtol=1e-5, atol=1e-5, equal_nan=True)
         assert cnt_gpu >= 4
 
+
+def test_auto_hot_pixels_match_cpu_with_or_without_acceleration():
     frame_large = _make_diffraction_frame((512, 512))
     out_auto = apply_processing(
         frame_large, hot_pixel_enable=True, hot_pixel_window=3, hot_pixel_sigma=8.0, device="auto"
@@ -434,10 +472,12 @@ def test_auto_threshold_vs_explicit_device_bypass_and_fallback_logging(caplog, m
     assert gpu_backend.gpu_analyze_quality_stats(small, device="auto") is None
     assert gpu_backend.gpu_near_bright_mask(small, small == 0, 100.0, 2, device="auto") is None
 
-    # Explicit GPU device bypasses auto size thresholds
-    assert gpu_hot_pixel_replace(small, device="cupy") is not None
-    assert gpu_nanpercentiles(small, [1.0, 99.0], device="cupy") is not None
-    assert gpu_backend.gpu_analyze_quality_stats(small, device="cupy") is not None
+    # Explicit GPU requests bypass thresholds even if discovery later fails.
+    assert gpu_backend._should_use_gpu(small.size, "cupy", min_auto_pixels=16_384)
+    available = gpu_backend.get_cupy("cupy") is not None
+    assert (gpu_hot_pixel_replace(small, device="cupy") is not None) == available
+    assert (gpu_nanpercentiles(small, [1.0, 99.0], device="cupy") is not None) == available
+    assert (gpu_backend.gpu_analyze_quality_stats(small, device="cupy") is not None) == available
 
     # Explicit cupy does not silently fall back to opencl
     assert gpu_backend.select_discrete_opencl_device("cupy") is None
@@ -446,6 +486,7 @@ def test_auto_threshold_vs_explicit_device_bypass_and_fallback_logging(caplog, m
     def boom(*_args, **_kwargs):
         raise RuntimeError("synthetic gpu failure")
 
+    monkeypatch.setattr(gpu_backend, "get_cupy", lambda _: np)
     monkeypatch.setattr(gpu_backend, "gpu_hot_pixel_replace_device", boom)
     with caplog.at_level("WARNING", logger="core.gpu_backend"):
         res = gpu_hot_pixel_replace(small, device="cupy")
@@ -565,3 +606,41 @@ def test_opencl_hot_pixel_fallback_on_cupyless_host(monkeypatch):
     ocl_calls.clear()
     apply_processing(small, hot_pixel_enable=True, device="auto")
     assert ocl_calls == []
+
+
+@pytest.mark.parametrize("shape,radius", [((2, 8), 3), ((6, 3), 5), ((1, 1), 7),
+                                         ((9, 11), 1), ((17, 29), 4), ((35, 51), 18)])
+@pytest.mark.parametrize("device", ["cpu", "cuda", "opencl"])
+def test_near_bright_clips_square_to_detector(shape, radius, device):
+    if device == "cuda" and gpu_backend.get_cupy(device) is None:
+        pytest.skip("CUDA unavailable")
+    if device == "opencl" and gpu_backend.get_opencl_runtime(device) is None:
+        pytest.skip("OpenCL unavailable")
+    raw = np.zeros(shape, dtype=np.int32)
+    raw[0, -1] = 20000
+    raw[-1, 0] = 19999
+    data = raw[:, ::-1]
+    data.flags.writeable = False
+    zero = data == 0
+    before = data.copy()
+    expected = np.zeros_like(zero)
+    for y, x in zip(*np.nonzero(zero)):
+        roi = data[max(0, y - radius):y + radius + 1, max(0, x - radius):x + radius + 1]
+        expected[y, x] = np.any(roi >= 20000)
+    result = near_bright_mask(data, zero, 20000, radius, device=device)
+    assert result.dtype == np.bool_
+    np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(data, before)
+    np.testing.assert_array_equal(zero, before == 0)
+
+
+def test_small_mask_auto_stays_on_cpu_without_initialising_cuda(monkeypatch):
+    def unexpected_probe(*args, **kwargs):
+        raise AssertionError("sub-megapixel auto mask should not open a GPU context")
+
+    monkeypatch.setattr(gpu_backend, "get_cupy", unexpected_probe)
+    data = np.zeros((768, 768), dtype=np.int32)
+    data[0, 0] = 20000
+    result = near_bright_mask(data, data == 0, 20000, 4, device="auto")
+    assert result.sum() == 24
+    assert not result[0, 0]

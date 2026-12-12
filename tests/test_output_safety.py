@@ -1,3 +1,5 @@
+import os
+import subprocess
 import threading
 import unittest
 from pathlib import Path
@@ -91,6 +93,25 @@ class OutputPlanningTests(unittest.TestCase):
 
 
 class OutputDirectorySafetyTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "directory junctions are Windows-specific")
+    def test_format_junction_outside_output_root_is_rejected(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "out"
+            outside = Path(tmp) / "outside"
+            root.mkdir()
+            outside.mkdir()
+            # mklink emits the system console code page, even in Python UTF-8 mode.
+            subprocess.run(
+                ["cmd.exe", "/d", "/c", "mklink", "/J", str(root / "npy"), str(outside)],
+                capture_output=True,
+                check=True,
+            )
+            with self.assertRaises(UnsafeOutputPathError):
+                ensure_output_directory(root, Path("."), "npy")
+            self.assertEqual(list(outside.iterdir()), [])
+
     def test_format_symlink_outside_output_root_is_rejected(self):
         with self.subTest("symlink"):
             from tempfile import TemporaryDirectory

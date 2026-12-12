@@ -149,9 +149,8 @@ class LoaderDiscoveryTests(unittest.TestCase):
             pass
         if os.name == "nt":
             completed = subprocess.run(
-                ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                ["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)],
                 capture_output=True,
-                text=True,
             )
             return completed.returncode == 0 and link.exists()
         return False
