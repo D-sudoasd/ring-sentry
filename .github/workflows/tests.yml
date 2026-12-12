@@ -17,6 +17,13 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.8", "3.12", "3.13"]
+        # setup-python has Linux 3.8 builds for 24.04, but none for 26.04.
+        exclude:
+          - os: ubuntu-latest
+            python-version: "3.8"
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.8"
     env:
       MPLBACKEND: Agg
       PYTHONDONTWRITEBYTECODE: "1"
